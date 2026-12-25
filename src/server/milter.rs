@@ -471,7 +471,10 @@ pub async fn handle_milter_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 }
 
                 let started = std::time::Instant::now();
-                let verdict = state.engine.scan(&ctx).await?;
+                let mut verdict = state.engine.scan(&ctx).await?;
+                // Also record in the quarantine store for API list/release
+                // (the MTA additionally holds it via SMFIR_QUARANTINE).
+                super::maybe_store_quarantine(&state, &ctx, &mut verdict);
                 state.stats.record_verdict(
                     &verdict,
                     started.elapsed(),

@@ -18,7 +18,8 @@ pub use fuzzy::{
     RedisFuzzyStore,
 };
 pub use store::{
-    BayesStore, BayesTotals, InMemoryBayesStore, RedisBayesStore, TokenCounts, GLOBAL_SCOPE,
+    BayesStore, BayesTotals, FileBayesStore, InMemoryBayesStore, RedisBayesStore, TokenCounts,
+    GLOBAL_SCOPE,
 };
 
 const STOP_WORDS: &[&str] = &[

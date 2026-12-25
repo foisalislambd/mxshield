@@ -29,10 +29,21 @@ RUN chown -R mxshield:mxshield /etc/mxshield /var/lib/mxshield
 USER mxshield
 WORKDIR /var/lib/mxshield
 
+# Config is actually loaded: --config below, $MXSHIELD_CONFIG, or the
+# /etc/mxshield/mxshield.toml fallback in the binary. Mount your own file
+# over /etc/mxshield/mxshield.toml or override via MXSHIELD_* env vars
+# (e.g. MXSHIELD_CLAMAV_ENABLED=true MXSHIELD_CLAMAV_ADDRESS=clamav:3310
+# MXSHIELD_BAYES_REDIS_URL=redis://valkey:6379/0 MXSHIELD_API_TOKEN=...).
+# Bayes training + quarantine persist under /var/lib/mxshield (volume).
+ENV MXSHIELD_CONFIG=/etc/mxshield/mxshield.toml \
+    MXSHIELD_BAYES_PATH=/var/lib/mxshield/bayes.json \
+    MXSHIELD_QUARANTINE_DIR=/var/lib/mxshield/quarantine
+VOLUME ["/var/lib/mxshield"]
+
 EXPOSE 11333 11332 11334
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD curl -fsS http://127.0.0.1:11333/v1/health || exit 1
 
 ENTRYPOINT ["/usr/local/bin/mxshield"]
-CMD ["serve", "--bind", "0.0.0.0:11333", "--milter-bind", "0.0.0.0:11332"]
+CMD ["--config", "/etc/mxshield/mxshield.toml", "serve", "--bind", "0.0.0.0:11333", "--milter-bind", "0.0.0.0:11332"]

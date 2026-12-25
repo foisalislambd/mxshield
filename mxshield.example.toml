@@ -1,15 +1,24 @@
 # mxshield configuration file
 # Modern Rust anti-spam & attachment security engine (Rspamd + Olefy replacement)
+#
+# Loaded via: --config <path>, else $MXSHIELD_CONFIG, else
+# /etc/mxshield/mxshield.toml (Docker), else built-in defaults.
+# MXSHIELD_* environment variables override this file (see README).
+# The Docker image copies this file to /etc/mxshield/mxshield.toml and
+# sets MXSHIELD_BAYES_PATH / MXSHIELD_QUARANTINE_DIR under /var/lib/mxshield.
 
 [server]
-bind = "127.0.0.1:11333"
+bind = "0.0.0.0:11333"
+milter_bind = "0.0.0.0:11332"
 hostname = "mail.example.com"
 max_message_bytes = 26214400 # 25 MiB
+# api_token = "change-me" # require Bearer token on learn/quarantine APIs
 
 [thresholds]
 add_header = 4.0
 greylist = 6.0
 soft_reject = 10.0
+quarantine = 13.0
 reject = 15.0
 
 [bayes]
@@ -17,7 +26,9 @@ enabled = true
 min_learns = 10
 spam_weight = 5.0
 ham_weight = -3.0
-# Optional Valkey/Redis backend (in-memory used when omitted)
+# Persistent training: file store (single node) OR Valkey/Redis (multi-node).
+# With neither set, Bayes is in-memory and training is lost on restart.
+path = "/var/lib/mxshield/bayes.json"
 # redis_url = "redis://127.0.0.1:6379/0"
 key_prefix = "mxshield:bayes"
 
@@ -27,36 +38,42 @@ check_spf = true
 check_dkim = true
 check_dmarc = true
 check_arc = true
+check_bimi = true
 dnsbl_zones = ["zen.spamhaus.org", "bl.spamcop.net"]
 surbl_zones = ["multi.surbl.org"]
 
 [inspect]
 enabled = true
-check_magic_mismatch = true
-check_ooxml_macros = true
-check_ole2_macros = true
 check_phishing_urls = true
-max_archive_entries = 1000
+check_pdf = true
+check_rtf = true
+max_archive_entries = 500
 max_compression_ratio = 100.0
 
 [clamav]
+# Enable when a clamd is reachable (e.g. compose service "clamav").
 enabled = false
 address = "127.0.0.1:3310"
 timeout_ms = 5000
+fail_closed = false
 
 [guard]
 enabled = true
 greylist_delay_secs = 300
 greylist_expiry_secs = 86400
-rate_limit_capacity = 30.0
-rate_limit_refill_per_sec = 0.5
+rate_limit_window_secs = 60
+rate_limit_max_requests = 60
 allow_ips = ["127.0.0.1", "::1"]
 allow_domains = []
 block_ips = []
 block_domains = []
 
+[quarantine]
+enabled = true
+dir = "/var/lib/mxshield/quarantine"
+max_items = 10000
+
 [weights]
 # Override default symbol weights as needed:
 # OLE2_VBA_MACRO = 9.0
-# MAGIC_MIME_MISMATCH = 7.5
 # SPF_FAIL = 5.0
