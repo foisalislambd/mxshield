@@ -303,6 +303,20 @@ pub struct ScanVerdict {
     pub quarantine_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_message: Option<String>,
+    /// Human-readable reason for the action (mxwire/mailox contract field).
+    #[serde(default)]
+    pub reason: String,
+    /// Suggested SMTP reply code for reject/soft-reject/greylist actions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smtp_code: Option<u16>,
+    /// Header an MTA should add for `add_header` (and may add otherwise).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header_value: Option<String>,
+    /// Set by the HTTP server when a quarantined message was stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarantine_id: Option<String>,
     pub duration_ms: u64,
 }
 
@@ -417,6 +431,27 @@ impl ScoringEngine {
         };
         let headers = format_verdict_headers(ctx, total_score, action, &symbols);
         let duration_ms = started.elapsed().as_millis() as u64;
+        let reason = action_message
+            .clone()
+            .or_else(|| quarantine_reason.clone())
+            .unwrap_or_else(|| match action {
+                Action::Accept => "Accepted".into(),
+                Action::AddHeader => format!("Spam score {total_score:.2}"),
+                Action::Greylist => "Greylisted, retry later".into(),
+                Action::SoftReject => "Temporarily rejected by anti-spam policy".into(),
+                Action::Quarantine => format!("Quarantined by mxshield (score {total_score:.2})"),
+                Action::Reject => "Message rejected by anti-spam policy".into(),
+            });
+        let smtp_code = match action {
+            Action::Reject => Some(550),
+            Action::SoftReject | Action::Greylist => Some(451),
+            _ => None,
+        };
+        let (header_name, header_value) = headers
+            .iter()
+            .find(|(k, _)| k == "X-MxShield-Status")
+            .map(|(k, v)| (Some(k.clone()), Some(v.clone())))
+            .unwrap_or_default();
 
         Ok(ScanVerdict {
             score: total_score,
@@ -426,6 +461,11 @@ impl ScoringEngine {
             header_changes,
             quarantine_reason,
             action_message,
+            reason,
+            smtp_code,
+            header_name,
+            header_value,
+            quarantine_id: None,
             duration_ms,
         })
     }
@@ -444,12 +484,29 @@ impl ScoringEngine {
             }
         }
 
-        // 2. Built-in hard policy overrides.
-        if active.contains("GUARD_ALLOWLIST") {
-            return (Action::Accept, None, Vec::new());
+        // 2. Built-in hard policy overrides. GTUBE (pipeline test), a DMARC
+        // p=reject failure, blocklist and virus hits reject regardless of
+        // score and are NOT bypassed by the guard allowlist (a localhost
+        // GTUBE/DMARC test through mxwire must still be rejected).
+        if active.contains("GTUBE") {
+            return (
+                Action::Reject,
+                Some("GTUBE anti-spam test pattern".into()),
+                Vec::new(),
+            );
+        }
+        if active.contains("DMARC_POLICY_REJECT") {
+            return (
+                Action::Reject,
+                Some("Rejected by DMARC policy (p=reject)".into()),
+                Vec::new(),
+            );
         }
         if active.contains("GUARD_BLOCKLIST") || active.contains("CLAMAV_VIRUS") {
             return (Action::Reject, None, Vec::new());
+        }
+        if active.contains("GUARD_ALLOWLIST") {
+            return (Action::Accept, None, Vec::new());
         }
         if active.contains("GUARD_RATE_LIMITED") || active.contains("CLAMAV_SCAN_FAILED") {
             return (Action::SoftReject, None, Vec::new());
@@ -457,7 +514,7 @@ impl ScoringEngine {
         if active.contains("DMARC_POLICY_QUARANTINE") && score < self.thresholds.reject {
             return (
                 Action::Quarantine,
-                Some("Quarantined by DMARC policy".into()),
+                Some("Quarantined by DMARC policy (p=quarantine)".into()),
                 Vec::new(),
             );
         }

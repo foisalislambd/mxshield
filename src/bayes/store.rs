@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::core::MxShieldError;
 use async_trait::async_trait;
 use redis::AsyncCommands;
+use serde::{Deserialize, Serialize};
 
 /// Global Bayes namespace key.
 pub const GLOBAL_SCOPE: &str = "global";
@@ -12,14 +13,14 @@ pub const GLOBAL_SCOPE: &str = "global";
 const REDIS_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Aggregate document counts stored in a Bayesian backend.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct BayesTotals {
     pub spam_docs: u64,
     pub ham_docs: u64,
 }
 
 /// Per-token spam and ham occurrence counts.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct TokenCounts {
     pub spam: u64,
     pub ham: u64,
@@ -82,13 +83,13 @@ pub struct InMemoryBayesStore {
     scopes: RwLock<HashMap<String, InMemoryScope>>,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 struct StoredToken {
     counts: TokenCounts,
     last_seen_unix: u64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct InMemoryScope {
     totals: BayesTotals,
     tokens: HashMap<String, StoredToken>,
@@ -407,5 +408,199 @@ impl BayesStore for RedisBayesStore {
             .map_err(|err| MxShieldError::Store(format!("redis bayes prune failed: {err}")))?;
 
         Ok(stale.len() as u64)
+    }
+}
+
+/// Persistent file-backed BayesStore: whole state as JSON at `path`,
+/// rewritten atomically (tmp + rename) on every learn/expire. Suitable for
+/// single-node deployments; use Redis/Valkey for multi-node. A corrupt
+/// existing file is a hard startup error, never silently discarded.
+#[derive(Debug)]
+pub struct FileBayesStore {
+    path: std::path::PathBuf,
+    scopes: RwLock<HashMap<String, InMemoryScope>>,
+}
+
+impl FileBayesStore {
+    /// Open (or create) the Bayes file at `path`, creating parent dirs.
+    pub fn new(path: impl Into<std::path::PathBuf>) -> Result<Self, MxShieldError> {
+        let path = path.into();
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        let scopes = if path.exists() {
+            let raw = std::fs::read_to_string(&path)?;
+            if raw.trim().is_empty() {
+                HashMap::new()
+            } else {
+                serde_json::from_str(&raw).map_err(|err| {
+                    MxShieldError::Store(format!("corrupt bayes file {}: {err}", path.display()))
+                })?
+            }
+        } else {
+            HashMap::new()
+        };
+        Ok(Self {
+            path,
+            scopes: RwLock::new(scopes),
+        })
+    }
+
+    fn persist(&self, scopes: &HashMap<String, InMemoryScope>) -> Result<(), MxShieldError> {
+        let tmp = self.path.with_extension("json.tmp");
+        let raw = serde_json::to_string(scopes)
+            .map_err(|err| MxShieldError::Store(format!("bayes serialize failed: {err}")))?;
+        std::fs::write(&tmp, raw)?;
+        std::fs::rename(&tmp, &self.path)?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl BayesStore for FileBayesStore {
+    async fn learn_at(
+        &self,
+        scope: &str,
+        is_spam: bool,
+        tokens: &[String],
+        now_unix: u64,
+    ) -> Result<BayesTotals, MxShieldError> {
+        let mut guard = self
+            .scopes
+            .write()
+            .map_err(|_| MxShieldError::Store("file bayes lock poisoned".into()))?;
+        let mut next = guard.clone();
+        let state = next.entry(scope.to_string()).or_default();
+        if is_spam {
+            state.totals.spam_docs += 1;
+        } else {
+            state.totals.ham_docs += 1;
+        }
+        for tok in tokens {
+            let entry = state.tokens.entry(tok.clone()).or_default();
+            if is_spam {
+                entry.counts.spam += 1;
+            } else {
+                entry.counts.ham += 1;
+            }
+            entry.last_seen_unix = entry.last_seen_unix.max(now_unix);
+        }
+        let totals = state.totals;
+        self.persist(&next)?;
+        *guard = next;
+        Ok(totals)
+    }
+
+    async fn get_token_counts(
+        &self,
+        scope: &str,
+        tokens: &[String],
+    ) -> Result<HashMap<String, TokenCounts>, MxShieldError> {
+        let guard = self
+            .scopes
+            .read()
+            .map_err(|_| MxShieldError::Store("file bayes lock poisoned".into()))?;
+        let mut out = HashMap::with_capacity(tokens.len());
+        if let Some(state) = guard.get(scope) {
+            for tok in tokens {
+                if let Some(stored) = state.tokens.get(tok) {
+                    out.insert(tok.clone(), stored.counts);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn get_totals(&self, scope: &str) -> Result<BayesTotals, MxShieldError> {
+        let guard = self
+            .scopes
+            .read()
+            .map_err(|_| MxShieldError::Store("file bayes lock poisoned".into()))?;
+        Ok(guard
+            .get(scope)
+            .map_or(BayesTotals::default(), |s| s.totals))
+    }
+
+    async fn expire_tokens(
+        &self,
+        scope: &str,
+        now_unix: u64,
+        ttl_secs: u64,
+        max_tokens: usize,
+    ) -> Result<u64, MxShieldError> {
+        let mut guard = self
+            .scopes
+            .write()
+            .map_err(|_| MxShieldError::Store("file bayes lock poisoned".into()))?;
+        let mut next = guard.clone();
+        let Some(state) = next.get_mut(scope) else {
+            return Ok(0);
+        };
+        let mut removed = 0u64;
+        if ttl_secs > 0 {
+            let cutoff = now_unix.saturating_sub(ttl_secs);
+            let before = state.tokens.len();
+            state.tokens.retain(|_, v| v.last_seen_unix >= cutoff);
+            removed += (before - state.tokens.len()) as u64;
+        }
+        if max_tokens > 0 && state.tokens.len() > max_tokens {
+            let excess = state.tokens.len() - max_tokens;
+            let mut order: Vec<(String, u64)> = state
+                .tokens
+                .iter()
+                .map(|(k, v)| (k.clone(), v.last_seen_unix))
+                .collect();
+            order.sort_by_key(|(_, ts)| *ts);
+            for (tok, _) in order.into_iter().take(excess) {
+                if state.tokens.remove(&tok).is_some() {
+                    removed += 1;
+                }
+            }
+        }
+        if removed > 0 {
+            self.persist(&next)?;
+            *guard = next;
+        }
+        Ok(removed)
+    }
+}
+
+#[cfg(test)]
+mod file_store_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn file_bayes_store_persists_across_reopen() {
+        let dir = std::env::temp_dir().join(format!("mxshield_bayes_{}", std::process::id()));
+        let path = dir.join("bayes.json");
+        let _ = std::fs::remove_dir_all(&dir);
+        {
+            let store = FileBayesStore::new(&path).expect("open");
+            let totals = store
+                .learn("global", true, &["jackpot".to_string()])
+                .await
+                .expect("learn spam");
+            assert_eq!(totals.spam_docs, 1);
+            store
+                .learn("alice@example.com", false, &["meeting".to_string()])
+                .await
+                .expect("learn ham");
+        }
+        let reopened = FileBayesStore::new(&path).expect("reopen");
+        assert_eq!(reopened.get_totals("global").await.expect("t").spam_docs, 1);
+        assert_eq!(
+            reopened
+                .get_totals("alice@example.com")
+                .await
+                .expect("t")
+                .ham_docs,
+            1
+        );
+        let counts = reopened
+            .get_token_counts("global", &["jackpot".to_string()])
+            .await
+            .expect("counts");
+        assert_eq!(counts["jackpot"].spam, 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

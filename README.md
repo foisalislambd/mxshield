@@ -29,8 +29,13 @@ cargo install mxshield
 ```bash
 docker pull ghcr.io/foisalislambd/mxshield:latest
 docker run -d --name mxshield \
-  -p 11333:11333 -p 11332:11332 \
+  -p 127.0.0.1:11333:11333 -p 127.0.0.1:11332:11332 \
+  -v mxshield-data:/var/lib/mxshield \
+  -e MXSHIELD_CLAMAV_ENABLED=true -e MXSHIELD_CLAMAV_ADDRESS=clamav:3310 \
   ghcr.io/foisalislambd/mxshield:latest
+# The image loads /etc/mxshield/mxshield.toml (mount your own over it) and
+# persists Bayes training + quarantine in the /var/lib/mxshield volume.
+# Keep the ports private (localhost / internal network only).
 ```
 
 Verify the daemon is healthy:
@@ -75,6 +80,56 @@ mxshield learn ham ham-sample.eml --user alice@example.com
 # Run deep attachment, macro, PDF, and phishing URL inspection
 mxshield inspect suspicious.eml --json
 ```
+
+
+### HTTP API contract
+
+`POST /v1/scan` and `POST /checkv2` accept **either**:
+
+1. **Raw RFC 5322 bytes** (primary contract), with envelope data in headers
+   (`IP`, `From`, `Rcpt`, `Helo`, `User` — or `X-MxShield-*` variants), or
+2. a **JSON envelope**: `{"raw_base64": "<base64 RFC 5322>", "client_ip": "...",
+   "mail_from": "...", "rcpt_to": ["..."], "helo_domain": "...",
+   "auth_user": "..."}` (`raw_message_base64` / `raw_message` also accepted;
+   this is what mxwire sends).
+
+A JSON body without a raw-message field is rejected with `400` — it is never
+scanned as if the JSON were mail. `/v1/scan` returns
+`{score, action, reason, smtp_code, header_name, header_value, symbols[],
+headers[], quarantine_id?}` where `action` is one of
+`accept|add_header|greylist|soft_reject|quarantine|reject`. GTUBE test mail
+and DMARC `p=reject` failures always `reject`; DMARC `p=quarantine` failures
+`quarantine` (and are stored, see below).
+
+| Endpoint | Purpose |
+| :--- | :--- |
+| `POST /v1/scan`, `POST /checkv2` | Scan (raw or JSON envelope); `/checkv2` is Rspamd-shaped |
+| `POST /learnspam`, `POST /learnham` | Bayes training (Rspamd-compatible; raw or envelope) |
+| `POST /v1/learn/spam`, `POST /v1/learn/ham` | Same, versioned aliases |
+| `GET /v1/quarantine` | List held messages |
+| `GET /v1/quarantine/{id}` | Held message + `raw_base64` |
+| `POST /v1/quarantine/{id}/release` | Mark released, returns `raw_base64` for caller reinjection |
+| `DELETE /v1/quarantine/{id}` | Delete held message |
+| `POST /v1/fuzzy`, `POST /v1/reply/register` | Fuzzy hash add / reply-whitelist register |
+| `GET /v1/health`, `GET /ping`, `GET /v1/stats`, `GET /v1/symbols`, `GET /metrics` | Health, stats, Prometheus metrics |
+
+Set `server.api_token` (or `MXSHIELD_API_TOKEN`) to require
+`Authorization: Bearer <token>` on learn/fuzzy/quarantine endpoints.
+There is no web UI; use the API/metrics or the mailox admin panel.
+
+### Configuration & environment overrides
+
+Config resolution: `--config <path>` → `$MXSHIELD_CONFIG` →
+`/etc/mxshield/mxshield.toml` (if present) → built-in defaults.
+Environment variables then override the file: `MXSHIELD_BIND`,
+`MXSHIELD_MILTER_BIND`, `MXSHIELD_HOSTNAME`, `MXSHIELD_MAX_MESSAGE_BYTES`,
+`MXSHIELD_API_TOKEN`, `MXSHIELD_BAYES_PATH` (persistent Bayes file),
+`MXSHIELD_BAYES_REDIS_URL` (Valkey/Redis Bayes+fuzzy+guard),
+`MXSHIELD_CLAMAV_ENABLED`, `MXSHIELD_CLAMAV_ADDRESS`,
+`MXSHIELD_CLAMAV_FAIL_CLOSED`, `MXSHIELD_QUARANTINE_DIR`,
+`MXSHIELD_QUARANTINE_ENABLED`, `MXSHIELD_REJECT_THRESHOLD`,
+`MXSHIELD_GREYLIST_DELAY_SECS`. Without `bayes.path` or `redis_url`,
+Bayes training is in-memory only and lost on restart.
 
 ### Ports & Endpoints
 

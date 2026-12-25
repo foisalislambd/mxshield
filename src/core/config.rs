@@ -17,6 +17,7 @@ pub struct MxShieldConfig {
     pub inspect: InspectConfig,
     pub clamav: ClamAvConfig,
     pub guard: GuardConfig,
+    pub quarantine: QuarantineConfig,
     /// Per-symbol weight overrides (symbol name -> score delta).
     pub weights: HashMap<String, f64>,
     /// Policy force-action rules evaluated after all scoring rules.
@@ -36,6 +37,82 @@ impl MxShieldConfig {
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, MxShieldError> {
         let raw = std::fs::read_to_string(path)?;
         Self::from_toml_str(&raw)
+    }
+
+    /// Load config: explicit path, else `$MXSHIELD_CONFIG`, else
+    /// `/etc/mxshield/mxshield.toml` when it exists (Docker image), else
+    /// built-in defaults. Environment overrides are always applied last,
+    /// so containers can be configured without mounting a file.
+    pub fn load(explicit: Option<&Path>) -> Result<Self, MxShieldError> {
+        let env_path = std::env::var_os("MXSHIELD_CONFIG").map(std::path::PathBuf::from);
+        let docker_path = Path::new("/etc/mxshield/mxshield.toml");
+        let mut cfg = if let Some(path) = explicit {
+            Self::from_file(path)?
+        } else if let Some(path) = env_path {
+            Self::from_file(path)?
+        } else if docker_path.exists() {
+            Self::from_file(docker_path)?
+        } else {
+            Self::default()
+        };
+        cfg.apply_env_overrides()?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Apply `MXSHIELD_*` environment overrides (see README "Configuration").
+    pub fn apply_env_overrides(&mut self) -> Result<(), MxShieldError> {
+        self.apply_env_overrides_from(std::env::vars())
+    }
+
+    /// Testable core of [`Self::apply_env_overrides`].
+    pub fn apply_env_overrides_from<I, K, V>(&mut self, vars: I) -> Result<(), MxShieldError>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
+        fn bad(key: &str, val: &str) -> MxShieldError {
+            MxShieldError::Config(format!("invalid value for {key}: {val:?}"))
+        }
+        for (k, v) in vars {
+            let (key, val) = (k.as_ref(), v.as_ref().trim());
+            if val.is_empty() {
+                continue;
+            }
+            match key {
+                "MXSHIELD_BIND" => self.server.bind = val.into(),
+                "MXSHIELD_MILTER_BIND" => self.server.milter_bind = Some(val.into()),
+                "MXSHIELD_HOSTNAME" => self.server.hostname = val.into(),
+                "MXSHIELD_MAX_MESSAGE_BYTES" => {
+                    self.server.max_message_bytes = val.parse().map_err(|_| bad(key, val))?;
+                }
+                "MXSHIELD_API_TOKEN" => self.server.api_token = Some(val.into()),
+                "MXSHIELD_BAYES_PATH" => self.bayes.path = Some(val.into()),
+                "MXSHIELD_BAYES_REDIS_URL" | "MXSHIELD_REDIS_URL" => {
+                    self.bayes.redis_url = Some(val.into());
+                }
+                "MXSHIELD_CLAMAV_ENABLED" => {
+                    self.clamav.enabled = parse_bool(val).ok_or_else(|| bad(key, val))?;
+                }
+                "MXSHIELD_CLAMAV_ADDRESS" => self.clamav.address = val.into(),
+                "MXSHIELD_CLAMAV_FAIL_CLOSED" => {
+                    self.clamav.fail_closed = parse_bool(val).ok_or_else(|| bad(key, val))?;
+                }
+                "MXSHIELD_QUARANTINE_DIR" => self.quarantine.dir = Some(val.into()),
+                "MXSHIELD_QUARANTINE_ENABLED" => {
+                    self.quarantine.enabled = parse_bool(val).ok_or_else(|| bad(key, val))?;
+                }
+                "MXSHIELD_REJECT_THRESHOLD" => {
+                    self.thresholds.reject = val.parse().map_err(|_| bad(key, val))?;
+                }
+                "MXSHIELD_GREYLIST_DELAY_SECS" => {
+                    self.guard.greylist_delay_secs = val.parse().map_err(|_| bad(key, val))?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// Validate that thresholds are monotonically non-decreasing.
@@ -64,6 +141,10 @@ pub struct ServerConfig {
     pub milter_io_timeout_secs: u64,
     pub hostname: String,
     pub max_message_bytes: usize,
+    /// When set, learn/fuzzy/quarantine endpoints require
+    /// `Authorization: Bearer <token>` (or `X-MxShield-Token`). Scan/health
+    /// stay open for MTA integration; bind privately regardless.
+    pub api_token: Option<String>,
 }
 
 impl Default for ServerConfig {
@@ -75,6 +156,7 @@ impl Default for ServerConfig {
             milter_io_timeout_secs: 30,
             hostname: "mxshield.local".into(),
             max_message_bytes: 25 * 1024 * 1024,
+            api_token: None,
         }
     }
 }
@@ -111,6 +193,10 @@ pub struct BayesConfig {
     pub spam_weight: f64,
     pub ham_weight: f64,
     pub redis_url: Option<String>,
+    /// Persistent on-disk Bayes store (JSON, atomic rewrite on learn).
+    /// Ignored when `redis_url` is set. Without either, Bayes is in-memory
+    /// and training is lost on restart.
+    pub path: Option<String>,
     pub key_prefix: String,
     pub fuzzy_enabled: bool,
     pub fuzzy_max_distance: u32,
@@ -136,6 +222,7 @@ impl Default for BayesConfig {
             spam_weight: 5.0,
             ham_weight: -3.0,
             redis_url: None,
+            path: None,
             key_prefix: "mxshield:bayes".into(),
             fuzzy_enabled: true,
             fuzzy_max_distance: 8,
@@ -331,5 +418,80 @@ impl Default for GuardConfig {
             block_domains: Vec::new(),
             multimaps: Vec::new(),
         }
+    }
+}
+
+/// Held-message (quarantine) store settings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuarantineConfig {
+    /// Store messages whose verdict action is `quarantine` for list/release.
+    pub enabled: bool,
+    /// Directory for persisted quarantine items (`<id>.eml` + `<id>.json`).
+    /// Without it the store is in-memory only and empties on restart.
+    pub dir: Option<String>,
+    /// Oldest released/unreleased items are evicted beyond this count (0 = unlimited).
+    pub max_items: usize,
+}
+
+impl Default for QuarantineConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            dir: None,
+            max_items: 10_000,
+        }
+    }
+}
+
+fn parse_bool(val: &str) -> Option<bool> {
+    match val.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_overrides_apply_and_reject_bad_values() {
+        let mut cfg = MxShieldConfig::default();
+        cfg.apply_env_overrides_from([
+            ("MXSHIELD_BIND", "0.0.0.0:11333"),
+            ("MXSHIELD_CLAMAV_ENABLED", "true"),
+            ("MXSHIELD_CLAMAV_ADDRESS", "clamav:3310"),
+            ("MXSHIELD_BAYES_PATH", "/var/lib/mxshield/bayes.json"),
+            ("MXSHIELD_QUARANTINE_DIR", "/var/lib/mxshield/quarantine"),
+            ("MXSHIELD_BAYES_REDIS_URL", "redis://valkey:6379/0"),
+            ("UNRELATED", "x"),
+        ])
+        .expect("overrides");
+        assert_eq!(cfg.server.bind, "0.0.0.0:11333");
+        assert!(cfg.clamav.enabled);
+        assert_eq!(cfg.clamav.address, "clamav:3310");
+        assert_eq!(
+            cfg.bayes.path.as_deref(),
+            Some("/var/lib/mxshield/bayes.json")
+        );
+        assert_eq!(
+            cfg.quarantine.dir.as_deref(),
+            Some("/var/lib/mxshield/quarantine")
+        );
+        assert!(cfg
+            .apply_env_overrides_from([("MXSHIELD_CLAMAV_ENABLED", "maybe")])
+            .is_err());
+    }
+
+    #[test]
+    fn toml_quarantine_and_bayes_path_parse() {
+        let cfg = MxShieldConfig::from_toml_str(
+            "[bayes]\npath = \"/data/bayes.json\"\n[quarantine]\ndir = \"/data/q\"\nmax_items = 5\n",
+        )
+        .expect("toml");
+        assert_eq!(cfg.bayes.path.as_deref(), Some("/data/bayes.json"));
+        assert_eq!(cfg.quarantine.max_items, 5);
     }
 }

@@ -18,7 +18,9 @@ use tracing_subscriber::EnvFilter;
     about = "Modern Rust anti-spam, email authentication, and MIME/macro security engine"
 )]
 struct Cli {
-    /// Path to TOML configuration file (uses defaults when omitted).
+    /// Path to TOML configuration file (else $MXSHIELD_CONFIG, else
+    /// /etc/mxshield/mxshield.toml if present, else defaults; MXSHIELD_*
+    /// env overrides always apply).
     #[arg(short, long, global = true)]
     config: Option<PathBuf>,
 
@@ -105,10 +107,7 @@ async fn main() {
 
 async fn run() -> Result<(), MxShieldError> {
     let cli = Cli::parse();
-    let mut config = match cli.config {
-        Some(path) => MxShieldConfig::from_file(path)?,
-        None => MxShieldConfig::default(),
-    };
+    let mut config = MxShieldConfig::load(cli.config.as_deref())?;
     config.validate()?;
 
     match cli.command {

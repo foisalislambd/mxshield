@@ -38,8 +38,18 @@ const FREEMAIL_DOMAINS: &[&str] = &[
     "tuta.io",
 ];
 
+/// GTUBE test string (SpamAssassin/Rspamd pipeline test pattern).
+pub const GTUBE_PATTERN: &str =
+    "XJS*C4JDBQADN1.NSBN3*2IDNEN*GTUBE-STANDARD-ANTI-UBE-TEST-EMAIL*C.34X";
+
 pub fn descriptors() -> Vec<RuleDescriptor> {
     vec![
+        RuleDescriptor::new(
+            "GTUBE",
+            RuleCategory::HeaderAnomaly,
+            100.0,
+            "GTUBE anti-spam test pattern present in message",
+        ),
         RuleDescriptor::new(
             "MISSING_MID",
             RuleCategory::HeaderAnomaly,
@@ -184,6 +194,22 @@ pub fn descriptors() -> Vec<RuleDescriptor> {
 pub fn evaluate(ctx: &ScanContext) -> Vec<SymbolHit> {
     let mut hits = Vec::new();
     let msg = &ctx.message;
+
+    // GTUBE: scan the raw message so the pattern is caught in any part,
+    // including base64-decoded bodies re-serialized by senders verbatim.
+    if ctx
+        .raw_message
+        .windows(GTUBE_PATTERN.len())
+        .any(|w| w == GTUBE_PATTERN.as_bytes())
+        || msg.text_body.contains(GTUBE_PATTERN)
+        || msg.html_body.contains(GTUBE_PATTERN)
+    {
+        hits.push(SymbolHit::new(
+            "GTUBE",
+            100.0,
+            "GTUBE anti-spam test pattern present in message",
+        ));
+    }
 
     // 1 & 2. MISSING_MID / INVALID_MSGID
     match msg.message_id.as_deref() {

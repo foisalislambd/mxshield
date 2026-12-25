@@ -2,6 +2,9 @@
 //! Prometheus /metrics, and Sendmail/Postfix Milter TCP server for mxshield.
 
 pub mod milter;
+pub mod quarantine;
+
+pub use quarantine::{QuarantineItem, QuarantineStore};
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -11,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use crate::auth::{AuthAndReputationRule, DnsResolver, HickoryDnsResolver};
 use crate::bayes::{
-    simhash_text, BayesClassifier, BayesRule, BayesStore, FuzzyRule, FuzzyStore,
+    simhash_text, BayesClassifier, BayesRule, BayesStore, FileBayesStore, FuzzyRule, FuzzyStore,
     InMemoryBayesStore, InMemoryFuzzyStore, RedisBayesStore, RedisFuzzyStore,
 };
 use crate::core::config::{MxShieldConfig, ThresholdsConfig};
@@ -23,12 +26,13 @@ use crate::guard::{
 };
 use crate::inspect::{ClamAvRule, InspectRule};
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::IntoResponse;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use serde::Serialize;
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
@@ -143,6 +147,7 @@ pub struct AppState {
     pub bayes: Arc<BayesClassifier>,
     pub fuzzy: Arc<dyn FuzzyStore>,
     pub guard_store: Arc<dyn GuardStore>,
+    pub quarantine: Arc<QuarantineStore>,
     pub stats: Arc<ScanStats>,
 }
 
@@ -163,9 +168,16 @@ pub fn build_app_state(
 ) -> Result<AppState, MxShieldError> {
     config.validate()?;
 
-    let bayes_store: Arc<dyn BayesStore> = match &config.bayes.redis_url {
-        Some(url) => Arc::new(RedisBayesStore::new(url, &config.bayes.key_prefix)?),
-        None => Arc::new(InMemoryBayesStore::default()),
+    // Persistence precedence: Redis/Valkey > on-disk file > in-memory.
+    let bayes_store: Arc<dyn BayesStore> = match (&config.bayes.redis_url, &config.bayes.path) {
+        (Some(url), _) => Arc::new(RedisBayesStore::new(url, &config.bayes.key_prefix)?),
+        (None, Some(path)) => Arc::new(FileBayesStore::new(path.clone())?),
+        (None, None) => {
+            tracing::warn!(
+                "Bayes is in-memory only; set bayes.path / MXSHIELD_BAYES_PATH or redis_url to persist training"
+            );
+            Arc::new(InMemoryBayesStore::default())
+        }
     };
     let bayes = Arc::new(BayesClassifier::new(config.bayes.clone(), bayes_store));
 
@@ -209,7 +221,9 @@ pub fn build_app_state(
         engine.add_rule(Arc::new(ClamAvRule::new(config.clamav.clone())));
     }
 
+    let quarantine = Arc::new(QuarantineStore::new(config.quarantine.clone())?);
     Ok(AppState {
+        quarantine,
         config: Arc::new(config),
         engine: Arc::new(engine),
         bayes,
@@ -221,18 +235,39 @@ pub fn build_app_state(
 
 /// Build the axum Router exposing Rspamd-compatible /checkv2, /v1/* endpoints, and /metrics.
 pub fn build_router(state: AppState) -> Router {
+    // Axum's default 2 MiB body limit would silently 413 real mail; allow
+    // max_message_bytes plus base64-envelope overhead (~4/3 + slack).
+    let body_limit = state
+        .config
+        .server
+        .max_message_bytes
+        .saturating_mul(4)
+        .saturating_div(3)
+        .saturating_add(64 * 1024);
     Router::new()
         .route("/healthz", get(handle_health))
+        .route("/ping", get(|| async { "pong\n" }))
         .route("/v1/health", get(handle_health))
         .route("/checkv2", post(handle_checkv2))
         .route("/v1/scan", post(handle_v1_scan))
+        // Rspamd-compatible learn endpoints (mailox calls these) + /v1 aliases.
+        .route("/learnspam", post(handle_learn_spam))
+        .route("/learnham", post(handle_learn_ham))
         .route("/v1/learn/spam", post(handle_learn_spam))
         .route("/v1/learn/ham", post(handle_learn_ham))
         .route("/v1/fuzzy", post(handle_fuzzy_add))
         .route("/v1/reply/register", post(handle_reply_register))
+        .route("/v1/quarantine", get(handle_quarantine_list))
+        .route("/v1/quarantine/{id}", get(handle_quarantine_get))
+        .route("/v1/quarantine/{id}", delete(handle_quarantine_delete))
+        .route(
+            "/v1/quarantine/{id}/release",
+            post(handle_quarantine_release),
+        )
         .route("/v1/symbols", get(handle_symbols))
         .route("/v1/stats", get(handle_stats))
         .route("/metrics", get(handle_metrics))
+        .layer(DefaultBodyLimit::max(body_limit))
         .with_state(state)
 }
 
@@ -361,6 +396,103 @@ struct RspamdCheckResponse {
     milter: RspamdMilterBlock,
     #[serde(rename = "message-id", skip_serializing_if = "Option::is_none")]
     message_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quarantine_id: Option<String>,
+}
+
+/// JSON envelope accepted alongside raw RFC 5322 bodies (mxwire contract).
+/// At least one of `raw_base64` / `raw_message_base64` / `raw_message` /
+/// `raw` must be present; envelope fields override HTTP headers.
+#[derive(Debug, Default, Deserialize)]
+struct ScanEnvelope {
+    raw_base64: Option<String>,
+    raw_message_base64: Option<String>,
+    raw_message: Option<String>,
+    raw: Option<String>,
+    client_ip: Option<String>,
+    ip: Option<String>,
+    helo: Option<String>,
+    helo_domain: Option<String>,
+    mail_from: Option<String>,
+    from: Option<String>,
+    envelope_from: Option<String>,
+    #[serde(default, deserialize_with = "de_string_or_vec")]
+    rcpt_to: Vec<String>,
+    #[serde(default, deserialize_with = "de_string_or_vec")]
+    rcpt: Vec<String>,
+    auth_user: Option<String>,
+    user: Option<String>,
+    authenticated: Option<bool>,
+    tls_active: Option<bool>,
+}
+
+fn de_string_or_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match Option::<OneOrMany>::deserialize(deserializer)? {
+        Some(OneOrMany::One(v)) => v
+            .split(',')
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty())
+            .collect(),
+        Some(OneOrMany::Many(v)) => v,
+        None => Vec::new(),
+    })
+}
+
+/// Decode a request body into (raw RFC 5322 bytes, optional envelope).
+/// Raw bodies pass through untouched. A JSON body without a raw-message
+/// field is a 400 — never scanned as if the JSON itself were mail (that
+/// silently accepted everything when mxwire posted JSON to a raw endpoint).
+fn decode_message_body(
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> Result<(Vec<u8>, Option<ScanEnvelope>), (StatusCode, String)> {
+    if body.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "empty message body".into()));
+    }
+    let content_type = header_str(headers, "content-type").unwrap_or_default();
+    let looks_json = content_type.contains("json")
+        || body.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{');
+    if !looks_json {
+        return Ok((body.to_vec(), None));
+    }
+    let env: ScanEnvelope = serde_json::from_slice(body).map_err(|err| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!(
+                "invalid JSON envelope ({err}); POST raw RFC 5322 bytes or JSON with raw_base64"
+            ),
+        )
+    })?;
+    let raw = if let Some(b64) = env.raw_base64.as_ref().or(env.raw_message_base64.as_ref()) {
+        base64::engine::general_purpose::STANDARD
+            .decode(b64.trim())
+            .map_err(|err| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("raw_base64 is not valid base64: {err}"),
+                )
+            })?
+    } else if let Some(text) = env.raw_message.as_ref().or(env.raw.as_ref()) {
+        text.clone().into_bytes()
+    } else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "JSON envelope missing raw_base64 (or raw_message_base64/raw_message)".into(),
+        ));
+    };
+    if raw.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "empty message in envelope".into()));
+    }
+    Ok((raw, Some(env)))
 }
 
 fn build_scan_context(
@@ -368,15 +500,16 @@ fn build_scan_context(
     headers: &HeaderMap,
     body: &Bytes,
 ) -> Result<ScanContext, (StatusCode, String)> {
-    if body.len() > state.config.server.max_message_bytes {
+    let (raw, envelope) = decode_message_body(headers, body)?;
+    if raw.len() > state.config.server.max_message_bytes {
         return Err((
             StatusCode::PAYLOAD_TOO_LARGE,
             "message exceeds max_message_bytes".into(),
         ));
     }
 
-    let mut ctx = ScanContext::from_raw(body.to_vec())
-        .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
+    let mut ctx =
+        ScanContext::from_raw(raw).map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
     ctx.hostname.clone_from(&state.config.server.hostname);
 
     if let Some(ip_str) = header_str(headers, "ip").or_else(|| header_str(headers, "x-mxshield-ip"))
@@ -405,7 +538,79 @@ fn build_scan_context(
         ctx.authenticated = true;
     }
 
+    // JSON envelope fields win over headers (mxwire sends everything here).
+    if let Some(env) = envelope {
+        if let Some(ip_str) = env.client_ip.as_deref().or(env.ip.as_deref()) {
+            if let Ok(ip) = ip_str.parse::<IpAddr>() {
+                ctx.client_ip = Some(ip);
+            }
+        }
+        if let Some(from) = env
+            .mail_from
+            .or(env.envelope_from)
+            .or(env.from)
+            .filter(|v| !v.trim().is_empty())
+        {
+            ctx.envelope_from = Some(from);
+        }
+        if let Some(helo) = env.helo.or(env.helo_domain) {
+            ctx.helo = Some(helo);
+        }
+        let rcpts = if env.rcpt_to.is_empty() {
+            env.rcpt
+        } else {
+            env.rcpt_to
+        };
+        if !rcpts.is_empty() {
+            ctx.envelope_to = rcpts;
+        }
+        if let Some(user) = env.auth_user.or(env.user).filter(|v| !v.trim().is_empty()) {
+            ctx.user = Some(user);
+            ctx.authenticated = true;
+        }
+        if let Some(auth) = env.authenticated {
+            ctx.authenticated = auth;
+        }
+        let _ = env.tls_active;
+    }
+
     Ok(ctx)
+}
+
+/// Store the message when the verdict is quarantine; sets quarantine_id.
+pub(crate) fn maybe_store_quarantine(
+    state: &AppState,
+    ctx: &ScanContext,
+    verdict: &mut ScanVerdict,
+) {
+    if verdict.action == Action::Quarantine && state.quarantine.enabled() {
+        match state.quarantine.store(ctx, verdict) {
+            Ok(id) => verdict.quarantine_id = Some(id),
+            Err(err) => tracing::warn!(error = %err, "failed to store quarantined message"),
+        }
+    }
+}
+
+/// Enforce the optional API token on learn/fuzzy/quarantine endpoints.
+fn check_api_token(state: &AppState, headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
+    let Some(expected) = &state.config.server.api_token else {
+        return Ok(());
+    };
+    let presented = header_str(headers, "x-mxshield-token").or_else(|| {
+        header_str(headers, "authorization").and_then(|v| {
+            v.strip_prefix("Bearer ")
+                .or_else(|| v.strip_prefix("bearer "))
+                .map(str::to_string)
+        })
+    });
+    if presented.as_deref() == Some(expected.as_str()) {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::UNAUTHORIZED,
+            "missing or invalid API token".into(),
+        ))
+    }
 }
 
 #[tracing::instrument(skip(state, headers, body))]
@@ -417,11 +622,12 @@ async fn handle_checkv2(
     let ctx = build_scan_context(&state, &headers, &body)?;
     let msg_id = ctx.message.message_id.clone();
     let started = Instant::now();
-    let verdict = state
+    let mut verdict = state
         .engine
         .scan(&ctx)
         .await
         .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    maybe_store_quarantine(&state, &ctx, &mut verdict);
     state
         .stats
         .record_verdict(&verdict, started.elapsed(), state.config.clamav.enabled);
@@ -429,6 +635,7 @@ async fn handle_checkv2(
         .bayes
         .maybe_autolearn(&ctx.message, verdict.score, ctx.user.as_deref())
         .await;
+    let quarantine_id = verdict.quarantine_id.clone();
 
     let mut symbols = HashMap::with_capacity(verdict.symbols.len());
     for hit in verdict.symbols {
@@ -462,6 +669,7 @@ async fn handle_checkv2(
         symbols,
         milter: RspamdMilterBlock { add_headers },
         message_id: msg_id,
+        quarantine_id,
     }))
 }
 
@@ -473,11 +681,12 @@ async fn handle_v1_scan(
 ) -> Result<Json<ScanVerdict>, (StatusCode, String)> {
     let ctx = build_scan_context(&state, &headers, &body)?;
     let started = Instant::now();
-    let verdict = state
+    let mut verdict = state
         .engine
         .scan(&ctx)
         .await
         .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    maybe_store_quarantine(&state, &ctx, &mut verdict);
     state
         .stats
         .record_verdict(&verdict, started.elapsed(), state.config.clamav.enabled);
@@ -518,9 +727,13 @@ async fn handle_learn_inner(
     body: Bytes,
     is_spam: bool,
 ) -> Result<Json<LearnResponse>, (StatusCode, String)> {
+    check_api_token(&state, &headers)?;
+    let (raw, envelope) = decode_message_body(&headers, &body)?;
     let parsed =
-        ParsedMessage::parse(&body).map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
-    let user = header_str(&headers, "x-mxshield-user").or_else(|| header_str(&headers, "user"));
+        ParsedMessage::parse(&raw).map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
+    let user = header_str(&headers, "x-mxshield-user")
+        .or_else(|| header_str(&headers, "user"))
+        .or_else(|| envelope.and_then(|e| e.auth_user.or(e.user)));
     let scope_label = user.clone().unwrap_or_else(|| "global".into());
     let totals = if is_spam {
         state.stats.learn_spam_total.fetch_add(1, Ordering::Relaxed);
@@ -551,8 +764,10 @@ async fn handle_fuzzy_add(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<FuzzyAddResponse>, (StatusCode, String)> {
+    check_api_token(&state, &headers)?;
+    let (raw, _envelope) = decode_message_body(&headers, &body)?;
     let parsed =
-        ParsedMessage::parse(&body).map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
+        ParsedMessage::parse(&raw).map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
     let fp = simhash_text(&parsed.combined_text());
     let label =
         header_str(&headers, "x-mxshield-fuzzy-label").unwrap_or_else(|| "spam_fuzzy".into());
@@ -600,6 +815,72 @@ async fn handle_reply_register(
         registered: true,
         message_id: msg_id,
     }))
+}
+
+#[derive(Serialize)]
+struct QuarantineListResponse {
+    items: Vec<QuarantineItem>,
+    total: usize,
+}
+
+#[derive(Serialize)]
+struct QuarantineItemResponse {
+    #[serde(flatten)]
+    item: QuarantineItem,
+    /// Raw RFC 5322 message, base64. Caller reinjects on release.
+    raw_base64: String,
+}
+
+async fn handle_quarantine_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<QuarantineListResponse>, (StatusCode, String)> {
+    check_api_token(&state, &headers)?;
+    let items = state.quarantine.list();
+    Ok(Json(QuarantineListResponse {
+        total: items.len(),
+        items,
+    }))
+}
+
+async fn handle_quarantine_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<QuarantineItemResponse>, (StatusCode, String)> {
+    check_api_token(&state, &headers)?;
+    let (item, raw_base64) = state
+        .quarantine
+        .get(&id)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "quarantine item not found".into()))?;
+    Ok(Json(QuarantineItemResponse { item, raw_base64 }))
+}
+
+async fn handle_quarantine_release(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<QuarantineItemResponse>, (StatusCode, String)> {
+    check_api_token(&state, &headers)?;
+    let (item, raw_base64) = state
+        .quarantine
+        .release(&id)
+        .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "quarantine item not found".into()))?;
+    Ok(Json(QuarantineItemResponse { item, raw_base64 }))
+}
+
+async fn handle_quarantine_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    check_api_token(&state, &headers)?;
+    if state.quarantine.delete(&id) {
+        Ok(Json(serde_json::json!({"deleted": true, "id": id})))
+    } else {
+        Err((StatusCode::NOT_FOUND, "quarantine item not found".into()))
+    }
 }
 
 #[derive(Serialize)]

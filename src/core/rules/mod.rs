@@ -48,7 +48,7 @@ impl RuleDescriptor {
     }
 }
 
-/// Configurable registry of 64 built-in production heuristic rules covering RFC/header anomalies,
+/// Configurable registry of 65 built-in production heuristic rules covering RFC/header anomalies,
 /// phishing & BEC, HTML/URI inspection, and malicious attachments/archives.
 #[derive(Debug, Clone)]
 pub struct RuleRegistry {
@@ -64,9 +64,9 @@ impl Default for RuleRegistry {
 }
 
 impl RuleRegistry {
-    /// Construct a registry populated with all 64 built-in production heuristic rules.
+    /// Construct a registry populated with all 65 built-in production heuristic rules.
     pub fn with_builtin_rules() -> Self {
-        let mut descriptors = Vec::with_capacity(64);
+        let mut descriptors = Vec::with_capacity(65);
         descriptors.extend(headers::descriptors());
         descriptors.extend(phishing::descriptors());
         descriptors.extend(html_uri::descriptors());
