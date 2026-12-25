@@ -12,6 +12,7 @@ keywords = ["antispam", "email", "dkim", "dmarc", "spf"]
 categories = ["email", "network-programming"]
 exclude = [
     "target/*",
+    "dist/*",
     ".github/*",
     "Dockerfile",
 ]
