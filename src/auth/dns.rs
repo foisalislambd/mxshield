@@ -5,8 +5,9 @@ use std::time::Duration;
 
 use crate::core::MxShieldError;
 use async_trait::async_trait;
-use hickory_resolver::error::ResolveErrorKind;
-use hickory_resolver::TokioAsyncResolver;
+use hickory_resolver::net::NetError;
+use hickory_resolver::proto::rr::RData;
+use hickory_resolver::TokioResolver;
 
 /// Default per-query DNS timeout (5 seconds).
 pub const DEFAULT_DNS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -42,7 +43,7 @@ pub trait DnsResolver: Send + Sync {
 /// System-backed async DNS resolver powered by hickory-resolver with per-query timeouts.
 #[derive(Debug, Clone)]
 pub struct HickoryDnsResolver {
-    inner: TokioAsyncResolver,
+    inner: TokioResolver,
     timeout: Duration,
 }
 
@@ -54,22 +55,21 @@ impl HickoryDnsResolver {
 
     /// Build a resolver from system config with a custom per-query timeout.
     pub fn from_system_conf_with_timeout(timeout: Duration) -> Result<Self, MxShieldError> {
-        let inner = TokioAsyncResolver::tokio_from_system_conf()
+        let inner = TokioResolver::builder_tokio()
+            .and_then(hickory_resolver::ResolverBuilder::build)
             .map_err(|err| MxShieldError::Dns(err.to_string()))?;
         Ok(Self { inner, timeout })
     }
 }
 
 fn map_hickory_err<T>(
-    res: Result<Result<T, hickory_resolver::error::ResolveError>, tokio::time::error::Elapsed>,
+    res: Result<Result<T, NetError>, tokio::time::error::Elapsed>,
 ) -> Result<Option<T>, MxShieldError> {
     match res {
         Err(_) => Err(MxShieldError::Dns("dns lookup timed out".into())),
         Ok(Ok(val)) => Ok(Some(val)),
-        Ok(Err(err)) => match err.kind() {
-            ResolveErrorKind::NoRecordsFound { .. } => Ok(None),
-            _ => Err(MxShieldError::Dns(err.to_string())),
-        },
+        Ok(Err(err)) if err.is_no_records_found() => Ok(None),
+        Ok(Err(err)) => Err(MxShieldError::Dns(err.to_string())),
     }
 }
 
@@ -80,12 +80,16 @@ impl DnsResolver for HickoryDnsResolver {
             tokio::time::timeout(self.timeout, self.inner.txt_lookup(domain)).await,
         )? {
             Some(resp) => Ok(resp
+                .answers()
                 .iter()
-                .map(|r| {
-                    r.txt_data()
-                        .iter()
-                        .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
-                        .collect::<String>()
+                .filter_map(|record| match &record.data {
+                    RData::TXT(txt) => Some(
+                        txt.txt_data
+                            .iter()
+                            .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
+                            .collect::<String>(),
+                    ),
+                    _ => None,
                 })
                 .collect()),
             None => Ok(Vec::new()),
@@ -96,7 +100,14 @@ impl DnsResolver for HickoryDnsResolver {
         match map_hickory_err(
             tokio::time::timeout(self.timeout, self.inner.ipv4_lookup(domain)).await,
         )? {
-            Some(resp) => Ok(resp.iter().map(|ip| ip.0).collect()),
+            Some(resp) => Ok(resp
+                .answers()
+                .iter()
+                .filter_map(|record| match &record.data {
+                    RData::A(addr) => Some(addr.0),
+                    _ => None,
+                })
+                .collect()),
             None => Ok(Vec::new()),
         }
     }
@@ -105,7 +116,14 @@ impl DnsResolver for HickoryDnsResolver {
         match map_hickory_err(
             tokio::time::timeout(self.timeout, self.inner.ipv6_lookup(domain)).await,
         )? {
-            Some(resp) => Ok(resp.iter().map(|ip| ip.0).collect()),
+            Some(resp) => Ok(resp
+                .answers()
+                .iter()
+                .filter_map(|record| match &record.data {
+                    RData::AAAA(addr) => Some(addr.0),
+                    _ => None,
+                })
+                .collect()),
             None => Ok(Vec::new()),
         }
     }
@@ -116,15 +134,17 @@ impl DnsResolver for HickoryDnsResolver {
         )? {
             Some(resp) => {
                 let mut pairs: Vec<(u16, String)> = resp
+                    .answers()
                     .iter()
-                    .map(|mx| {
-                        (
-                            mx.preference(),
-                            mx.exchange()
+                    .filter_map(|record| match &record.data {
+                        RData::MX(mx) => Some((
+                            mx.preference,
+                            mx.exchange
                                 .to_utf8()
                                 .trim_end_matches('.')
                                 .to_ascii_lowercase(),
-                        )
+                        )),
+                        _ => None,
                     })
                     .collect();
                 pairs.sort_by_key(|(pref, _)| *pref);
@@ -139,8 +159,14 @@ impl DnsResolver for HickoryDnsResolver {
             tokio::time::timeout(self.timeout, self.inner.reverse_lookup(ip)).await,
         )? {
             Some(resp) => Ok(resp
+                .answers()
                 .iter()
-                .map(|name| name.to_utf8().trim_end_matches('.').to_ascii_lowercase())
+                .filter_map(|record| match &record.data {
+                    RData::PTR(ptr) => {
+                        Some(ptr.0.to_utf8().trim_end_matches('.').to_ascii_lowercase())
+                    }
+                    _ => None,
+                })
                 .collect()),
             None => Ok(Vec::new()),
         }

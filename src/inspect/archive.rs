@@ -140,7 +140,10 @@ fn inspect_zip_recursive(
             continue;
         };
 
-        let name = file.name().to_string();
+        let name = file
+            .name()
+            .map(std::borrow::Cow::into_owned)
+            .unwrap_or_default();
         let lower = name.to_ascii_lowercase();
 
         if file.encrypted() {

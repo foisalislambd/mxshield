@@ -9,7 +9,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use rsa::pkcs1::DecodeRsaPublicKey;
 use rsa::pkcs8::{DecodePublicKey, EncodePublicKey};
-use rsa::{Pkcs1v15Sign, RsaPrivateKey, RsaPublicKey};
+use rsa::{Pkcs1v15Sign, PrivateKey, PublicKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -137,7 +137,7 @@ impl DkimResult {
 /// Public key fetched from a `<selector>._domainkey.<domain>` TXT record.
 #[derive(Debug, Clone)]
 pub enum DkimPublicKey {
-    Rsa(RsaPublicKey),
+    Rsa(PublicKey),
     Ed25519(ed25519_dalek::VerifyingKey),
 }
 
@@ -454,8 +454,8 @@ pub fn parse_key_record(txt: &str) -> Result<DkimKeyRecord, KeyError> {
         .map_err(|_| KeyError::Perm("invalid base64 in p=".into()))?;
     let key = match k.as_str() {
         "rsa" => {
-            let pk = RsaPublicKey::from_public_key_der(&der)
-                .or_else(|_| RsaPublicKey::from_pkcs1_der(&der))
+            let pk = PublicKey::from_public_key_der(&der)
+                .or_else(|_| PublicKey::from_pkcs1_der(&der))
                 .map_err(|_| KeyError::Perm("invalid RSA public key".into()))?;
             if rsa::traits::PublicKeyParts::size(&pk) * 8 < MIN_RSA_BITS {
                 return Err(KeyError::Perm("RSA key shorter than 1024 bits".into()));
@@ -510,7 +510,7 @@ pub fn verify_signature(
     let hash = Sha256::digest(data);
     match (key, alg) {
         (DkimPublicKey::Rsa(pk), SigningAlgorithm::RsaSha256) => pk
-            .verify(Pkcs1v15Sign::new::<Sha256>(), &hash, signature)
+            .verify(Pkcs1v15Sign::new::<rsa::sha2::Sha256>(), &hash, signature)
             .is_ok(),
         (DkimPublicKey::Ed25519(vk), SigningAlgorithm::Ed25519Sha256) => {
             let Ok(sig) = ed25519_dalek::Signature::from_slice(signature) else {
@@ -691,7 +691,7 @@ pub fn parse_canon(c: Option<&str>) -> Option<(Canonicalization, Canonicalizatio
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum DkimSigningKey {
-    Rsa(Box<RsaPrivateKey>),
+    Rsa(Box<PrivateKey>),
     Ed25519(ed25519_dalek::SigningKey),
 }
 
@@ -709,7 +709,7 @@ impl DkimSigningKey {
         let hash = Sha256::digest(data);
         match self {
             Self::Rsa(k) => k
-                .sign(Pkcs1v15Sign::new::<Sha256>(), &hash)
+                .sign(Pkcs1v15Sign::new::<rsa::sha2::Sha256>(), &hash)
                 .map_err(|e| e.to_string()),
             Self::Ed25519(k) => {
                 use ed25519_dalek::Signer as _;
@@ -722,7 +722,7 @@ impl DkimSigningKey {
     pub fn dns_txt_record(&self) -> Result<String, String> {
         match self {
             Self::Rsa(k) => {
-                let der = RsaPublicKey::from(k.as_ref())
+                let der = PublicKey::from(k.as_ref())
                     .to_public_key_der()
                     .map_err(|e| e.to_string())?;
                 Ok(format!("v=DKIM1; k=rsa; p={}", B64.encode(der.as_bytes())))
