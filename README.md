@@ -7,7 +7,13 @@
 
 **mxshield** is a high-speed, memory-safe Rust anti-spam, email authentication, and MIME/macro security engine built with `#![forbid(unsafe_code)]`. It evaluates incoming and outgoing mail over HTTP (`/checkv2` and `/v1/*`) or Milter TCP, combining SPF/DKIM/DMARC/ARC verification, DNSBLs, greylisting, per-user Bayesian filtering, and deep OOXML/OLE2/PDF/phishing inspection.
 
-## Highlights
+## Role in the mailox suite
+
+mxshield is the anti-spam and email-authentication engine of [mailox](https://github.com/foisalislambd/mailox), a self-hosted mail server suite made of five focused Rust engines. mailox is the control plane (admin panel, webmail, provisioning, TLS); mxshield decides whether a message is spam, forged, or dangerous. In a mailox deployment [mxwire](https://github.com/foisalislambd/mxwire) sends every inbound (and submitted) message to mxshield over HTTP before accepting it, and applies the returned verdict — accept, add a header, greylist, quarantine, or reject. Quarantined mail and Bayes training are managed from the mailox admin panel through mxshield's API.
+
+It also runs standalone as a drop-in scanner for any MTA that can call an HTTP `/checkv2`-style endpoint or speak Milter.
+
+## Features
 
 - **Email authentication** — native SPF, DKIM, DMARC, and ARC verification with clean `Authentication-Results` headers.
 - **Multi-layer spam scoring** — DNSBL/SURBL lookups, greylisting, fuzzy hashing, rate limiting, and per-user/global Bayesian learning.
@@ -53,7 +59,7 @@ cargo build --release
 ./target/release/mxshield --help
 ```
 
-## Easy Usage & Configuration Guide
+## Configuration & usage
 
 Copy the example config (or run with built-in defaults):
 
@@ -117,6 +123,22 @@ Set `server.api_token` (or `MXSHIELD_API_TOKEN`) to require
 `Authorization: Bearer <token>` on learn/fuzzy/quarantine endpoints.
 There is no web UI; use the API/metrics or the mailox admin panel.
 
+### Configuration file
+
+One TOML file (see [`mxshield.example.toml`](mxshield.example.toml) for every option):
+
+| Section | What it controls |
+| :--- | :--- |
+| `[server]` | HTTP `bind`, `milter_bind`, `hostname`, `max_message_bytes`, optional `api_token` |
+| `[thresholds]` | Score cut-offs for `add_header`, `greylist`, `soft_reject`, `quarantine`, `reject` |
+| `[bayes]` | Classifier on/off, `min_learns`, spam/ham weights, persistent `path` file or Valkey/Redis `redis_url` |
+| `[auth]` | SPF/DKIM/DMARC/ARC/BIMI checks, `dnsbl_zones`, `surbl_zones` |
+| `[inspect]` | Phishing-URL, PDF and RTF inspection, archive limits (`max_archive_entries`, `max_compression_ratio`) |
+| `[clamav]` | Optional clamd antivirus: `enabled`, `address`, `timeout_ms`, `fail_closed` |
+| `[guard]` | Greylisting delays, rate limits, allow/block IP and domain lists |
+| `[quarantine]` | Held-message store: `enabled`, `dir`, `max_items` |
+| `[weights]` | Per-symbol score overrides |
+
 ### Configuration & environment overrides
 
 Config resolution: `--config <path>` → `$MXSHIELD_CONFIG` →
@@ -138,7 +160,33 @@ Bayes training is in-memory only and lost on restart.
 | `11333` | HTTP scanning & admin API (`POST /checkv2`, `GET /v1/health`) |
 | `11332` | Milter TCP listener for MTA integration |
 
-## The Mailox Suite
+## Integration with mailox
+
+In the full [mailox](https://github.com/foisalislambd/mailox) stack you normally do not configure mxshield by hand — mailox generates its config and wires it to mxwire:
+
+- **Scanning:** mxwire is configured with `[mxshield] base_url` pointing at mxshield and POSTs each raw message to `/v1/scan` with envelope headers; the verdict action drives accept / add-header / quarantine / tempfail / reject at SMTP time.
+- **Admin:** the mailox panel uses the quarantine and learn endpoints (guarded by `MXSHIELD_API_TOKEN`) to release held mail and train the Bayes classifier from user actions.
+- **Persistence:** Bayes training and quarantine live on a volume (or in Valkey/Redis for multi-node), so learning survives restarts.
+- **Health:** mailox's watchdog polls `GET /v1/health`.
+
+Keep both ports on a private network — mxshield trusts the envelope data its caller sends.
+
+## Development
+
+Requires Rust 1.88+ (see `rust-version` in `Cargo.toml`).
+
+```bash
+git clone https://github.com/foisalislambd/mxshield.git
+cd mxshield
+cargo build --release
+cargo test --workspace --all-targets
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+`#![forbid(unsafe_code)]` is enforced. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## The mailox suite
 
 Mailox is built as five focused, standalone Rust engines that work seamlessly together or independently:
 
