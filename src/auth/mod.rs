@@ -308,8 +308,7 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::sync::Arc;
 
-    use rand::rngs::OsRng;
-    use rsa::RsaPrivateKey;
+    use rsa::PrivateKey;
 
     use super::*;
 
@@ -396,7 +395,9 @@ mod tests {
         .as_bytes();
 
         // Ed25519 sign + verify
-        let ed_key = DkimSigningKey::Ed25519(ed25519_dalek::SigningKey::generate(&mut OsRng));
+        let ed_key = DkimSigningKey::Ed25519(ed25519_dalek::SigningKey::generate(
+            &mut rsa::rand_core::UnwrapErr(getrandom::SysRng),
+        ));
         dns.add_txt(
             "ed1._domainkey.example.com",
             vec![ed_key.dns_txt_record().expect("txt")],
@@ -418,7 +419,7 @@ mod tests {
         assert_eq!(res_tampered[0].status, DkimStatus::Fail);
 
         // RSA-2048 sign + verify
-        let rsa_priv = RsaPrivateKey::new(&mut OsRng, 2048).expect("rsa keygen");
+        let rsa_priv = PrivateKey::new(&mut getrandom::SysRng, 2048).expect("rsa keygen");
         let rsa_key = DkimSigningKey::Rsa(Box::new(rsa_priv));
         dns.add_txt(
             "rsa1._domainkey.example.com",
@@ -475,7 +476,9 @@ mod tests {
     #[tokio::test]
     async fn arc_chain_sign_and_verify_pass_and_tamper_fail() {
         let dns = MockDnsResolver::default();
-        let key = DkimSigningKey::Ed25519(ed25519_dalek::SigningKey::generate(&mut OsRng));
+        let key = DkimSigningKey::Ed25519(ed25519_dalek::SigningKey::generate(
+            &mut rsa::rand_core::UnwrapErr(getrandom::SysRng),
+        ));
         dns.add_txt(
             "arc1._domainkey.relay.example",
             vec![key.dns_txt_record().expect("txt")],

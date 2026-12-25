@@ -121,7 +121,7 @@ pub fn inspect_ole2(data: &[u8]) -> Ole2Findings {
                 continue;
             }
             if let Some(sec) = sector_slice(data, fat_sid, sector_size) {
-                for chunk in sec.chunks_exact(4) {
+                for chunk in sec.as_chunks::<4>().0 {
                     fat.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
                 }
             }
@@ -141,7 +141,7 @@ pub fn inspect_ole2(data: &[u8]) -> Ole2Findings {
             let Some(sec) = sector_slice(data, cur, sector_size) else {
                 break;
             };
-            for entry_bytes in sec.chunks_exact(128) {
+            for entry_bytes in sec.as_chunks::<128>().0 {
                 let entry_type = entry_bytes[66];
                 if entry_type == 0 {
                     continue;

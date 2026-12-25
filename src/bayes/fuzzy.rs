@@ -135,7 +135,7 @@ impl FuzzyStore for InMemoryFuzzyStore {
         let mut best: Option<FuzzyHit> = None;
         for (&stored, (label, weight)) in guard.iter() {
             let dist = hamming_distance(hash, stored);
-            if dist <= max_distance && best.as_ref().map_or(true, |b| dist < b.distance) {
+            if dist <= max_distance && best.as_ref().is_none_or(|b| dist < b.distance) {
                 best = Some(FuzzyHit {
                     matched_hash: stored,
                     distance: dist,
@@ -226,7 +226,7 @@ impl FuzzyStore for RedisFuzzyStore {
                 continue;
             };
             let dist = hamming_distance(hash, stored);
-            if dist <= max_distance && best.as_ref().map_or(true, |b| dist < b.distance) {
+            if dist <= max_distance && best.as_ref().is_none_or(|b| dist < b.distance) {
                 let (w_str, label) = meta.split_once('|').unwrap_or(("6.0", "fuzzy"));
                 let weight = w_str.parse::<f64>().unwrap_or(6.0);
                 best = Some(FuzzyHit {
