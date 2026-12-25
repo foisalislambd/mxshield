@@ -7,6 +7,20 @@
 
 **mxshield** is a high-speed, memory-safe Rust anti-spam, email authentication, and MIME/macro security engine built with `#![forbid(unsafe_code)]`. It evaluates incoming and outgoing mail over HTTP (`/checkv2` and `/v1/*`) or Milter TCP, combining SPF/DKIM/DMARC/ARC verification, DNSBLs, greylisting, per-user Bayesian filtering, and deep OOXML/OLE2/PDF/phishing inspection.
 
+**Replaces:** Rspamd (+ Olefy-style attachment scanning) in a Mailcow-style stack.
+
+## Architecture
+
+```text
+  mxwire ──POST /v1/scan──▶ ┌────────────────── mxshield ──────────────────┐
+  (or any MTA via Milter)   │ SPF/DKIM/DMARC/ARC/BIMI · DNSBL/SURBL        │
+  mailox panel ──quarantine/│ greylist · rate limit · Bayes (per-user)     │
+                learn API──▶│ MIME/macro/PDF/phishing inspection · ClamAV? │
+                            │ verdict: accept/header/greylist/quarantine/  │
+                            │          soft_reject/reject + score+symbols  │
+                            └──────────────────────────────────────────────┘
+```
+
 ## Role in the mailox suite
 
 mxshield is the anti-spam and email-authentication engine of [mailox](https://github.com/foisalislambd/mailox), a self-hosted mail server suite made of five focused Rust engines. mailox is the control plane (admin panel, webmail, provisioning, TLS); mxshield decides whether a message is spam, forged, or dangerous. In a mailox deployment [mxwire](https://github.com/foisalislambd/mxwire) sends every inbound (and submitted) message to mxshield over HTTP before accepting it, and applies the returned verdict — accept, add a header, greylist, quarantine, or reject. Quarantined mail and Bayes training are managed from the mailox admin panel through mxshield's API.
@@ -170,6 +184,17 @@ In the full [mailox](https://github.com/foisalislambd/mailox) stack you normally
 - **Health:** mailox's watchdog polls `GET /v1/health`.
 
 Keep both ports on a private network — mxshield trusts the envelope data its caller sends.
+
+## Security
+
+- `#![forbid(unsafe_code)]`; unprivileged user in Docker; no web UI attack surface.
+- Keep ports 11333/11332 private: the scan contract trusts caller-supplied envelope data (client IP, sender), so only your MTA/panel may reach it.
+- Guard learn/quarantine endpoints with `MXSHIELD_API_TOKEN`.
+- Archive limits (`max_archive_entries`, `max_compression_ratio`) and macro/PDF inspection run on untrusted attachments inside the daemon — still keep the container updated.
+
+## Documentation
+
+Full guides live in [`docs/`](docs/README.md): [installation](docs/installation.md) · [configuration reference](docs/configuration-reference.md) · [protocols & API reference](docs/protocols-or-api-reference.md) · [integration with mailox](docs/integration-with-mailox.md) · [operations](docs/operations.md) · [troubleshooting](docs/troubleshooting.md) · [AI agent guide](docs/ai-agent-guide.md).
 
 ## Development
 
