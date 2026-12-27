@@ -491,9 +491,10 @@ impl ThresholdsOverride {
 }
 
 /// Message field a [`CustomRuleConfig`] matches against.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CustomRuleField {
+    #[default]
     Subject,
     Body,
     From,
@@ -501,12 +502,6 @@ pub enum CustomRuleField {
     Url,
     /// A named header (`header` field of the rule).
     Header,
-}
-
-impl Default for CustomRuleField {
-    fn default() -> Self {
-        Self::Subject
-    }
 }
 
 /// One per-user/domain custom spam rule: case-insensitive substring match

@@ -11,8 +11,13 @@ const EICAR: &[u8] = br"X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TES
 #[tokio::test]
 #[ignore = "needs a live clamd; set MXSHIELD_TEST_CLAMAV_ADDR"]
 async fn real_clamd_detects_eicar_and_passes_clean() {
-    let addr = std::env::var("MXSHIELD_TEST_CLAMAV_ADDR")
-        .expect("MXSHIELD_TEST_CLAMAV_ADDR must point at a live clamd");
+    // Other ignored-test jobs (Valkey) run every ignored test; without a
+    // clamd address this one has nothing to prove and skips. The
+    // clamav-eicar CI job sets the address and fails if clamd is down.
+    let Ok(addr) = std::env::var("MXSHIELD_TEST_CLAMAV_ADDR") else {
+        eprintln!("MXSHIELD_TEST_CLAMAV_ADDR unset; skipping real clamd EICAR test");
+        return;
+    };
     let client = ClamAvClient::new(addr, Duration::from_secs(30));
 
     // clamd can take minutes to load signatures on first start.
