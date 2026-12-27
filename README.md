@@ -5,6 +5,8 @@
 [![CI](https://github.com/foisalislambd/mxshield/actions/workflows/ci.yml/badge.svg)](https://github.com/foisalislambd/mxshield/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
+Current release: **0.2.2**. Apache-2.0 only.
+
 **mxshield** is a high-speed, memory-safe Rust anti-spam, email authentication, and MIME/macro security engine built with `#![forbid(unsafe_code)]`. It evaluates incoming and outgoing mail over HTTP (`/checkv2` and `/v1/*`) or Milter TCP, combining SPF/DKIM/DMARC/ARC verification, DNSBLs, greylisting, per-user Bayesian filtering, ClamAV antivirus (on by default in the shipped compose stack), per-user/domain spam settings with custom rules, and deep OOXML/OLE2/PDF/phishing inspection.
 
 **Replaces:** Rspamd (+ Olefy-style attachment scanning) in a Mailcow-style stack.
