@@ -14,12 +14,14 @@ use std::time::{Duration, Instant};
 
 use crate::auth::{AuthAndReputationRule, DnsResolver, HickoryDnsResolver};
 use crate::bayes::{
-    simhash_text, BayesClassifier, BayesRule, BayesStore, FileBayesStore, FuzzyRule, FuzzyStore,
-    InMemoryBayesStore, InMemoryFuzzyStore, RedisBayesStore, RedisFuzzyStore,
+    simhash_text, BayesClassifier, BayesRule, BayesStore, FileBayesStore, FileFuzzyStore,
+    FuzzyRule, FuzzyStore, InMemoryBayesStore, InMemoryFuzzyStore, RedisBayesStore,
+    RedisFuzzyStore,
 };
-use crate::core::config::{MxShieldConfig, ThresholdsConfig};
+use crate::core::config::{MxShieldConfig, SettingsConfig, SpamSettings, ThresholdsConfig};
 use crate::core::{
     Action, MxShieldError, ParsedMessage, RuleRegistry, ScanContext, ScanVerdict, ScoringEngine,
+    SettingsStore, UserSettingsRule,
 };
 use crate::guard::{
     register_outbound_message_id, GuardRule, GuardStore, InMemoryGuardStore, RedisGuardStore,
@@ -148,6 +150,7 @@ pub struct AppState {
     pub fuzzy: Arc<dyn FuzzyStore>,
     pub guard_store: Arc<dyn GuardStore>,
     pub quarantine: Arc<QuarantineStore>,
+    pub settings: Arc<SettingsStore>,
     pub stats: Arc<ScanStats>,
 }
 
@@ -181,9 +184,11 @@ pub fn build_app_state(
     };
     let bayes = Arc::new(BayesClassifier::new(config.bayes.clone(), bayes_store));
 
-    let fuzzy_store: Arc<dyn FuzzyStore> = match &config.bayes.redis_url {
-        Some(url) => Arc::new(RedisFuzzyStore::new(url, &config.bayes.fuzzy_key_prefix)?),
-        None => Arc::new(InMemoryFuzzyStore::default()),
+    let fuzzy_store: Arc<dyn FuzzyStore> = match (&config.bayes.redis_url, &config.bayes.fuzzy_path)
+    {
+        (Some(url), _) => Arc::new(RedisFuzzyStore::new(url, &config.bayes.fuzzy_key_prefix)?),
+        (None, Some(path)) => Arc::new(FileFuzzyStore::new(path.clone())?),
+        (None, None) => Arc::new(InMemoryFuzzyStore::default()),
     };
 
     let guard_store: Arc<dyn GuardStore> = match &config.bayes.redis_url {
@@ -196,8 +201,11 @@ pub fn build_app_state(
         None => Arc::new(HickoryDnsResolver::from_system_conf()?),
     };
 
+    let settings = Arc::new(SettingsStore::new(config.settings.clone())?);
     let mut engine = ScoringEngine::new(config.thresholds.clone(), config.weights.clone())
-        .with_force_actions(config.force_actions.clone());
+        .with_force_actions(config.force_actions.clone())
+        .with_settings(Arc::clone(&settings));
+    engine.add_rule(Arc::new(UserSettingsRule::new(Arc::clone(&settings))));
     engine.add_rule(Arc::new(RuleRegistry::with_builtin_rules()));
     engine.add_rule(Arc::new(GuardRule::new(
         config.guard.clone(),
@@ -224,6 +232,7 @@ pub fn build_app_state(
     let quarantine = Arc::new(QuarantineStore::new(config.quarantine.clone())?);
     Ok(AppState {
         quarantine,
+        settings,
         config: Arc::new(config),
         engine: Arc::new(engine),
         bayes,
@@ -263,6 +272,25 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/v1/quarantine/{id}/release",
             post(handle_quarantine_release),
+        )
+        .route(
+            "/v1/quarantine/{id}/learn-spam",
+            post(handle_quarantine_learn_spam),
+        )
+        // Per-user / per-domain spam settings + custom rules (token-guarded,
+        // enforced in scan immediately).
+        .route("/v1/settings", get(handle_settings_list))
+        .route(
+            "/v1/settings/users/{user}",
+            get(handle_settings_get_user)
+                .put(handle_settings_put_user)
+                .delete(handle_settings_delete_user),
+        )
+        .route(
+            "/v1/settings/domains/{domain}",
+            get(handle_settings_get_domain)
+                .put(handle_settings_put_domain)
+                .delete(handle_settings_delete_domain),
         )
         .route("/v1/symbols", get(handle_symbols))
         .route("/v1/stats", get(handle_stats))
@@ -355,6 +383,7 @@ struct HealthResponse {
     version: &'static str,
     hostname: String,
     rules: usize,
+    clamav_enabled: bool,
 }
 
 async fn handle_health(State(state): State<AppState>) -> Json<HealthResponse> {
@@ -363,6 +392,7 @@ async fn handle_health(State(state): State<AppState>) -> Json<HealthResponse> {
         version: env!("CARGO_PKG_VERSION"),
         hostname: state.config.server.hostname.clone(),
         rules: state.engine.rule_count(),
+        clamav_enabled: state.config.clamav.enabled,
     })
 }
 
@@ -737,6 +767,15 @@ async fn handle_learn_inner(
     let scope_label = user.clone().unwrap_or_else(|| "global".into());
     let totals = if is_spam {
         state.stats.learn_spam_total.fetch_add(1, Ordering::Relaxed);
+        // Spam learning also feeds the fuzzy hash store, so near-duplicate
+        // copies of a learned spam score FUZZY_DENIED on later scans.
+        let fp = simhash_text(&parsed.combined_text());
+        if fp != 0 {
+            let _ = state
+                .fuzzy
+                .record(fp, "learned_spam", state.config.bayes.fuzzy_weight)
+                .await;
+        }
         state.bayes.learn_spam(&parsed, user.as_deref()).await
     } else {
         state.stats.learn_ham_total.fetch_add(1, Ordering::Relaxed);
@@ -829,6 +868,35 @@ struct QuarantineItemResponse {
     item: QuarantineItem,
     /// Raw RFC 5322 message, base64. Caller reinjects on release.
     raw_base64: String,
+    /// Bayes class trained by this call (`"ham"` on first release).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bayes_trained: Option<&'static str>,
+    /// Bayes scopes trained (recipient addresses, or `["global"]`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    bayes_scopes: Vec<String>,
+}
+
+/// Bayes scopes for a quarantined message: its recipients (per-user
+/// classifiers), or the global scope when no recipient is known.
+fn quarantine_bayes_scopes(item: &QuarantineItem) -> Vec<Option<String>> {
+    let mut scopes: Vec<Option<String>> = Vec::new();
+    for rcpt in &item.recipients {
+        let addr = crate::core::config::extract_addr(rcpt);
+        if addr.contains('@') && !scopes.contains(&Some(addr.clone())) {
+            scopes.push(Some(addr));
+        }
+    }
+    if scopes.is_empty() {
+        scopes.push(None);
+    }
+    scopes
+}
+
+fn scope_labels(scopes: &[Option<String>]) -> Vec<String> {
+    scopes
+        .iter()
+        .map(|s| s.clone().unwrap_or_else(|| "global".into()))
+        .collect()
 }
 
 async fn handle_quarantine_list(
@@ -853,7 +921,12 @@ async fn handle_quarantine_get(
         .quarantine
         .get(&id)
         .ok_or_else(|| (StatusCode::NOT_FOUND, "quarantine item not found".into()))?;
-    Ok(Json(QuarantineItemResponse { item, raw_base64 }))
+    Ok(Json(QuarantineItemResponse {
+        item,
+        raw_base64,
+        bayes_trained: None,
+        bayes_scopes: Vec::new(),
+    }))
 }
 
 async fn handle_quarantine_release(
@@ -862,12 +935,196 @@ async fn handle_quarantine_release(
     Path(id): Path<String>,
 ) -> Result<Json<QuarantineItemResponse>, (StatusCode, String)> {
     check_api_token(&state, &headers)?;
-    let (item, raw_base64) = state
+    let (item, raw_base64, first_release) = state
         .quarantine
-        .release(&id)
+        .release_once(&id)
         .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?
         .ok_or_else(|| (StatusCode::NOT_FOUND, "quarantine item not found".into()))?;
-    Ok(Json(QuarantineItemResponse { item, raw_base64 }))
+
+    // Releasing held mail means "this was not spam": train Bayes ham for
+    // the recipients, exactly once (repeat releases stay idempotent and
+    // do not retrain).
+    let mut bayes_trained = None;
+    let mut bayes_scopes = Vec::new();
+    if first_release {
+        if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&raw_base64) {
+            if let Ok(parsed) = ParsedMessage::parse(&raw) {
+                let scopes = quarantine_bayes_scopes(&item);
+                for scope in &scopes {
+                    if state
+                        .bayes
+                        .learn_ham(&parsed, scope.as_deref())
+                        .await
+                        .is_ok()
+                    {
+                        state.stats.learn_ham_total.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                bayes_trained = Some("ham");
+                bayes_scopes = scope_labels(&scopes);
+            }
+        }
+    }
+    Ok(Json(QuarantineItemResponse {
+        item,
+        raw_base64,
+        bayes_trained,
+        bayes_scopes,
+    }))
+}
+
+#[derive(Serialize)]
+struct QuarantineLearnSpamResponse {
+    learned: &'static str,
+    id: String,
+    deleted: bool,
+    bayes_scopes: Vec<String>,
+}
+
+/// Confirm a held message is spam: train Bayes spam (+ fuzzy hash) for
+/// the recipients, then delete it from quarantine.
+async fn handle_quarantine_learn_spam(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<QuarantineLearnSpamResponse>, (StatusCode, String)> {
+    check_api_token(&state, &headers)?;
+    let (item, raw_base64) = state
+        .quarantine
+        .get(&id)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "quarantine item not found".into()))?;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(&raw_base64)
+        .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    let parsed =
+        ParsedMessage::parse(&raw).map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
+    let scopes = quarantine_bayes_scopes(&item);
+    for scope in &scopes {
+        state
+            .bayes
+            .learn_spam(&parsed, scope.as_deref())
+            .await
+            .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+        state.stats.learn_spam_total.fetch_add(1, Ordering::Relaxed);
+    }
+    let fp = simhash_text(&parsed.combined_text());
+    if fp != 0 {
+        let _ = state
+            .fuzzy
+            .record(fp, "quarantine_spam", state.config.bayes.fuzzy_weight)
+            .await;
+    }
+    let deleted = state.quarantine.delete(&id);
+    Ok(Json(QuarantineLearnSpamResponse {
+        learned: "spam",
+        id,
+        deleted,
+        bayes_scopes: scope_labels(&scopes),
+    }))
+}
+
+// ---- Per-user / per-domain spam settings API ----
+
+async fn handle_settings_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<SettingsConfig>, (StatusCode, String)> {
+    check_api_token(&state, &headers)?;
+    Ok(Json(state.settings.snapshot()))
+}
+
+async fn handle_settings_get_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(user): Path<String>,
+) -> Result<Json<SpamSettings>, (StatusCode, String)> {
+    check_api_token(&state, &headers)?;
+    state
+        .settings
+        .get_user(&user)
+        .map(Json)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "no settings for user".into()))
+}
+
+async fn handle_settings_put_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(user): Path<String>,
+    Json(settings): Json<SpamSettings>,
+) -> Result<Json<SpamSettings>, (StatusCode, String)> {
+    check_api_token(&state, &headers)?;
+    settings
+        .validate(&state.config.thresholds)
+        .map_err(|err| (StatusCode::BAD_REQUEST, err))?;
+    state
+        .settings
+        .put_user(&user, settings.clone())
+        .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    Ok(Json(settings))
+}
+
+async fn handle_settings_delete_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(user): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    check_api_token(&state, &headers)?;
+    let deleted = state
+        .settings
+        .delete_user(&user)
+        .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    if deleted {
+        Ok(Json(serde_json::json!({"deleted": true, "user": user})))
+    } else {
+        Err((StatusCode::NOT_FOUND, "no settings for user".into()))
+    }
+}
+
+async fn handle_settings_get_domain(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(domain): Path<String>,
+) -> Result<Json<SpamSettings>, (StatusCode, String)> {
+    check_api_token(&state, &headers)?;
+    state
+        .settings
+        .get_domain(&domain)
+        .map(Json)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "no settings for domain".into()))
+}
+
+async fn handle_settings_put_domain(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(domain): Path<String>,
+    Json(settings): Json<SpamSettings>,
+) -> Result<Json<SpamSettings>, (StatusCode, String)> {
+    check_api_token(&state, &headers)?;
+    settings
+        .validate(&state.config.thresholds)
+        .map_err(|err| (StatusCode::BAD_REQUEST, err))?;
+    state
+        .settings
+        .put_domain(&domain, settings.clone())
+        .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    Ok(Json(settings))
+}
+
+async fn handle_settings_delete_domain(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(domain): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    check_api_token(&state, &headers)?;
+    let deleted = state
+        .settings
+        .delete_domain(&domain)
+        .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    if deleted {
+        Ok(Json(serde_json::json!({"deleted": true, "domain": domain})))
+    } else {
+        Err((StatusCode::NOT_FOUND, "no settings for domain".into()))
+    }
 }
 
 async fn handle_quarantine_delete(

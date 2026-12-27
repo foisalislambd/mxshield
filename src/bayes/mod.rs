@@ -14,8 +14,8 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 pub use fuzzy::{
-    hamming_distance, simhash_text, FuzzyHit, FuzzyRule, FuzzyStore, InMemoryFuzzyStore,
-    RedisFuzzyStore,
+    hamming_distance, simhash_text, FileFuzzyStore, FuzzyHit, FuzzyRule, FuzzyStore,
+    InMemoryFuzzyStore, RedisFuzzyStore,
 };
 pub use store::{
     BayesStore, BayesTotals, FileBayesStore, InMemoryBayesStore, RedisBayesStore, TokenCounts,

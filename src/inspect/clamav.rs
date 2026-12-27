@@ -287,3 +287,135 @@ impl Rule for ClamAvRule {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    /// Standard EICAR anti-malware test string (not a real virus).
+    pub(crate) const EICAR: &[u8] =
+        br"X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
+
+    /// Minimal mock clamd speaking zPING / zINSTREAM: reports FOUND when
+    /// the streamed payload contains the EICAR string, OK otherwise.
+    /// This proves the wire protocol; the real-daemon EICAR proof runs in
+    /// CI against the official ClamAV image (tests/clamav_eicar.rs).
+    async fn spawn_mock_clamd() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr").to_string();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut header = Vec::new();
+                    let mut byte = [0u8; 1];
+                    loop {
+                        match stream.read(&mut byte).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) => {
+                                if byte[0] == 0 {
+                                    break;
+                                }
+                                header.push(byte[0]);
+                            }
+                        }
+                    }
+                    if header == b"zPING" {
+                        let _ = stream.write_all(b"PONG\0").await;
+                        return;
+                    }
+                    if header != b"zINSTREAM" {
+                        let _ = stream.write_all(b"UNKNOWN COMMAND\0").await;
+                        return;
+                    }
+                    let mut payload = Vec::new();
+                    loop {
+                        let mut len_buf = [0u8; 4];
+                        if stream.read_exact(&mut len_buf).await.is_err() {
+                            return;
+                        }
+                        let len = u32::from_be_bytes(len_buf) as usize;
+                        if len == 0 {
+                            break;
+                        }
+                        let mut chunk = vec![0u8; len];
+                        if stream.read_exact(&mut chunk).await.is_err() {
+                            return;
+                        }
+                        payload.extend_from_slice(&chunk);
+                    }
+                    let infected = payload.windows(EICAR.len()).any(|window| window == EICAR);
+                    let reply: &[u8] = if infected {
+                        b"stream: Win.Test.EICAR_HDB-1 FOUND\0"
+                    } else {
+                        b"stream: OK\0"
+                    };
+                    let _ = stream.write_all(reply).await;
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn clamav_instream_eicar_infected_clean_ok_and_rule_rejects() {
+        let addr = spawn_mock_clamd().await;
+        let client = ClamAvClient::new(addr.clone(), Duration::from_secs(5));
+        assert!(client.ping().await.expect("ping"));
+        assert_eq!(
+            client.scan_bytes(b"hello clean mail").await.expect("clean"),
+            ClamAvVerdict::Clean
+        );
+        let mut mail = b"From: a@evil.example\r\nSubject: hi\r\n\r\n".to_vec();
+        mail.extend_from_slice(EICAR);
+        assert_eq!(
+            client.scan_bytes(&mail).await.expect("eicar"),
+            ClamAvVerdict::Infected("Win.Test.EICAR_HDB-1".into())
+        );
+
+        // The scoring rule turns an infected verdict into CLAMAV_VIRUS.
+        let rule = ClamAvRule::new(ClamAvConfig {
+            enabled: true,
+            address: addr,
+            ..ClamAvConfig::default()
+        });
+        let ctx = ScanContext::from_raw(mail).expect("ctx");
+        let hits = rule.evaluate(&ctx).await.expect("eval");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "CLAMAV_VIRUS");
+        assert_eq!(hits[0].options, vec!["Win.Test.EICAR_HDB-1".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn clamav_unreachable_fail_open_vs_fail_closed() {
+        // Bind then drop to get a definitely-closed port.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr").to_string();
+        drop(listener);
+        let ctx = ScanContext::from_raw(b"Subject: hi\r\n\r\nbody".to_vec()).expect("ctx");
+
+        let open = ClamAvRule::new(ClamAvConfig {
+            enabled: true,
+            address: addr.clone(),
+            timeout_ms: 1000,
+            fail_closed: false,
+            ..ClamAvConfig::default()
+        });
+        let hits = open.evaluate(&ctx).await.expect("eval");
+        assert_eq!(hits[0].name, "CLAMAV_FAIL_OPEN");
+        assert_eq!(hits[0].score, 0.0);
+
+        let closed = ClamAvRule::new(ClamAvConfig {
+            enabled: true,
+            address: addr,
+            timeout_ms: 1000,
+            fail_closed: true,
+            ..ClamAvConfig::default()
+        });
+        let hits = closed.evaluate(&ctx).await.expect("eval");
+        assert_eq!(hits[0].name, "CLAMAV_SCAN_FAILED");
+    }
+}

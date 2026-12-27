@@ -70,3 +70,20 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
       - uses: EmbarkStudios/cargo-deny-action@v2
         continue-on-error: true
+
+  clamav-eicar:
+    name: Real ClamAV EICAR Scan
+    runs-on: ubuntu-latest
+    services:
+      clamav:
+        image: clamav/clamav:latest
+        ports:
+          - 3310:3310
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run real clamd EICAR test (waits for signature load)
+        env:
+          MXSHIELD_TEST_CLAMAV_ADDR: 127.0.0.1:3310
+        run: cargo test --test clamav_eicar -- --ignored --nocapture

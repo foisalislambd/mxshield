@@ -4,7 +4,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::core::error::MxShieldError;
-use crate::core::scoring::ForceActionRule;
+use crate::core::scoring::{Action, ForceActionRule};
 
 /// Top-level configuration for an mxshield instance.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -22,6 +22,8 @@ pub struct MxShieldConfig {
     pub weights: HashMap<String, f64>,
     /// Policy force-action rules evaluated after all scoring rules.
     pub force_actions: Vec<ForceActionRule>,
+    /// Per-user / per-domain spam settings and custom rules.
+    pub settings: SettingsConfig,
 }
 
 impl MxShieldConfig {
@@ -106,6 +108,11 @@ impl MxShieldConfig {
                 "MXSHIELD_REJECT_THRESHOLD" => {
                     self.thresholds.reject = val.parse().map_err(|_| bad(key, val))?;
                 }
+                "MXSHIELD_SETTINGS_PATH" => self.settings.path = Some(val.into()),
+                "MXSHIELD_FUZZY_PATH" => self.bayes.fuzzy_path = Some(val.into()),
+                "MXSHIELD_CLAMAV_TIMEOUT_MS" => {
+                    self.clamav.timeout_ms = val.parse().map_err(|_| bad(key, val))?;
+                }
                 "MXSHIELD_GREYLIST_DELAY_SECS" => {
                     self.guard.greylist_delay_secs = val.parse().map_err(|_| bad(key, val))?;
                 }
@@ -126,6 +133,16 @@ impl MxShieldConfig {
             return Err(MxShieldError::Config(
                 "thresholds must satisfy add_header <= greylist <= soft_reject <= quarantine <= reject".into(),
             ));
+        }
+        for (scope, settings) in self
+            .settings
+            .users
+            .iter()
+            .chain(self.settings.domains.iter())
+        {
+            settings
+                .validate(&self.thresholds)
+                .map_err(|err| MxShieldError::Config(format!("settings[{scope}]: {err}")))?;
         }
         Ok(())
     }
@@ -199,6 +216,9 @@ pub struct BayesConfig {
     pub path: Option<String>,
     pub key_prefix: String,
     pub fuzzy_enabled: bool,
+    /// Persistent on-disk fuzzy hash store (JSON). Without it (and without
+    /// `redis_url`) fuzzy hashes are in-memory and lost on restart.
+    pub fuzzy_path: Option<String>,
     pub fuzzy_max_distance: u32,
     pub fuzzy_weight: f64,
     pub fuzzy_key_prefix: String,
@@ -225,6 +245,7 @@ impl Default for BayesConfig {
             path: None,
             key_prefix: "mxshield:bayes".into(),
             fuzzy_enabled: true,
+            fuzzy_path: None,
             fuzzy_max_distance: 8,
             fuzzy_weight: 6.0,
             fuzzy_key_prefix: "mxshield:fuzzy".into(),
@@ -444,6 +465,225 @@ impl Default for QuarantineConfig {
     }
 }
 
+/// Partial threshold override for one user/domain; unset fields inherit
+/// the global `[thresholds]`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThresholdsOverride {
+    pub add_header: Option<f64>,
+    pub greylist: Option<f64>,
+    pub soft_reject: Option<f64>,
+    pub quarantine: Option<f64>,
+    pub reject: Option<f64>,
+}
+
+impl ThresholdsOverride {
+    /// Merge this override over the global thresholds.
+    pub fn merge(&self, base: &ThresholdsConfig) -> ThresholdsConfig {
+        ThresholdsConfig {
+            add_header: self.add_header.unwrap_or(base.add_header),
+            greylist: self.greylist.unwrap_or(base.greylist),
+            soft_reject: self.soft_reject.unwrap_or(base.soft_reject),
+            quarantine: self.quarantine.unwrap_or(base.quarantine),
+            reject: self.reject.unwrap_or(base.reject),
+        }
+    }
+}
+
+/// Message field a [`CustomRuleConfig`] matches against.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CustomRuleField {
+    #[default]
+    Subject,
+    Body,
+    From,
+    /// Any URL in the message.
+    Url,
+    /// A named header (`header` field of the rule).
+    Header,
+}
+
+/// One per-user/domain custom spam rule: case-insensitive substring match
+/// on a message field, contributing `score` (and optionally forcing an
+/// action) when it matches.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomRuleConfig {
+    pub name: String,
+    pub field: CustomRuleField,
+    /// Header name when `field == Header`.
+    pub header: Option<String>,
+    pub contains: String,
+    pub score: f64,
+    /// When set, a match forces this action (still below GTUBE / DMARC
+    /// p=reject / virus hard-reject policy).
+    pub action: Option<Action>,
+}
+
+impl Default for CustomRuleConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            field: CustomRuleField::Subject,
+            header: None,
+            contains: String::new(),
+            score: 5.0,
+            action: None,
+        }
+    }
+}
+
+impl CustomRuleConfig {
+    /// Symbol name emitted on a match: `CUSTOM_RULE_<NAME>`.
+    pub fn symbol_name(&self) -> String {
+        let mut out = String::from("CUSTOM_RULE_");
+        for c in self.name.chars() {
+            if c.is_ascii_alphanumeric() {
+                out.push(c.to_ascii_uppercase());
+            } else {
+                out.push('_');
+            }
+        }
+        out
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if self.name.trim().is_empty() {
+            return Err("custom rule name must not be empty".into());
+        }
+        if self.contains.trim().is_empty() {
+            return Err(format!(
+                "custom rule {:?} contains must not be empty",
+                self.name
+            ));
+        }
+        if !self.score.is_finite() {
+            return Err(format!("custom rule {:?} score must be finite", self.name));
+        }
+        if self.field == CustomRuleField::Header
+            && self.header.as_deref().is_none_or(|h| h.trim().is_empty())
+        {
+            return Err(format!(
+                "custom rule {:?} with field=header needs a header name",
+                self.name
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Spam settings for one mailbox user or one recipient domain.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpamSettings {
+    pub thresholds: Option<ThresholdsOverride>,
+    /// Sender addresses always accepted for this user/domain.
+    pub allow_senders: Vec<String>,
+    /// Sender addresses always rejected for this user/domain.
+    pub block_senders: Vec<String>,
+    /// Sender domains (exact or parent domain) always accepted.
+    pub allow_domains: Vec<String>,
+    /// Sender domains (exact or parent domain) always rejected.
+    pub block_domains: Vec<String>,
+    pub custom_rules: Vec<CustomRuleConfig>,
+    /// `Some(false)` disables greylisting for this user/domain.
+    pub greylist_enabled: Option<bool>,
+    /// `Some(false)` disables Bayes scoring for this user/domain.
+    pub bayes_enabled: Option<bool>,
+}
+
+impl SpamSettings {
+    /// Validate merged thresholds and custom rules.
+    pub fn validate(&self, base: &ThresholdsConfig) -> Result<(), String> {
+        if let Some(over) = &self.thresholds {
+            let t = over.merge(base);
+            let vals = [
+                t.add_header,
+                t.greylist,
+                t.soft_reject,
+                t.quarantine,
+                t.reject,
+            ];
+            if vals.iter().any(|v| !v.is_finite())
+                || !(t.add_header <= t.greylist
+                    && t.greylist <= t.soft_reject
+                    && t.soft_reject <= t.quarantine
+                    && t.quarantine <= t.reject)
+            {
+                return Err(
+                    "thresholds must satisfy add_header <= greylist <= soft_reject <= quarantine <= reject"
+                        .into(),
+                );
+            }
+        }
+        for rule in &self.custom_rules {
+            rule.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Per-user / per-domain spam settings (`[settings]` in TOML, or the
+/// `/v1/settings` API). Keys are lowercased mailbox addresses / domains.
+/// Resolution: exact user first, then the recipient domain.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SettingsConfig {
+    /// JSON file the settings API persists to (atomic rewrite). When the
+    /// file exists it is loaded over the TOML seed, so API edits survive
+    /// restarts. Without it, API edits are in-memory only.
+    pub path: Option<String>,
+    pub users: HashMap<String, SpamSettings>,
+    pub domains: HashMap<String, SpamSettings>,
+}
+
+impl SettingsConfig {
+    /// Resolve settings for a scan: `user` (auth/mailbox identity) or the
+    /// first recipient with an exact user entry wins; otherwise the first
+    /// recipient domain with an entry. Returns `(scope, settings)` where
+    /// scope is `user:<addr>` or `domain:<domain>`.
+    pub fn resolve(
+        &self,
+        user: Option<&str>,
+        recipients: &[String],
+    ) -> Option<(String, SpamSettings)> {
+        let mut candidates: Vec<String> = Vec::new();
+        if let Some(u) = user.filter(|u| !u.trim().is_empty()) {
+            candidates.push(u.trim().to_ascii_lowercase());
+        }
+        for rcpt in recipients {
+            let addr = extract_addr(rcpt);
+            if !addr.is_empty() && !candidates.contains(&addr) {
+                candidates.push(addr);
+            }
+        }
+        for addr in &candidates {
+            if let Some(settings) = self.users.get(addr) {
+                return Some((format!("user:{addr}"), settings.clone()));
+            }
+        }
+        for addr in &candidates {
+            if let Some(domain) = addr.rsplit_once('@').map(|(_, d)| d) {
+                if let Some(settings) = self.domains.get(domain) {
+                    return Some((format!("domain:{domain}"), settings.clone()));
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Extract a bare lowercased address from `Name <a@b>` or `a@b`.
+pub fn extract_addr(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let inner = match (trimmed.find('<'), trimmed.rfind('>')) {
+        (Some(open), Some(close)) if close > open => &trimmed[open + 1..close],
+        _ => trimmed,
+    };
+    inner.trim().trim_matches('"').to_ascii_lowercase()
+}
+
 fn parse_bool(val: &str) -> Option<bool> {
     match val.to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Some(true),
@@ -483,6 +723,46 @@ mod tests {
         assert!(cfg
             .apply_env_overrides_from([("MXSHIELD_CLAMAV_ENABLED", "maybe")])
             .is_err());
+    }
+
+    #[test]
+    fn toml_settings_users_domains_and_custom_rules_parse() {
+        let cfg = MxShieldConfig::from_toml_str(
+            r#"
+            [settings]
+            path = "/data/settings.json"
+            [settings.users."alice@example.com"]
+            allow_senders = ["friend@corp.org"]
+            greylist_enabled = false
+            [settings.users."alice@example.com".thresholds]
+            reject = 10.0
+            quarantine = 9.0
+            soft_reject = 8.0
+            greylist = 7.0
+            add_header = 6.0
+            [[settings.users."alice@example.com".custom_rules]]
+            name = "wire"
+            field = "subject"
+            contains = "wire transfer"
+            score = 7.0
+            action = "quarantine"
+            [settings.domains."example.com"]
+            block_domains = ["spam.example"]
+            "#,
+        )
+        .expect("toml settings");
+        let alice = &cfg.settings.users["alice@example.com"];
+        assert_eq!(alice.custom_rules[0].symbol_name(), "CUSTOM_RULE_WIRE");
+        assert_eq!(alice.greylist_enabled, Some(false));
+        assert_eq!(
+            cfg.settings.domains["example.com"].block_domains,
+            vec!["spam.example".to_string()]
+        );
+        // A non-monotonic merged threshold set is a config error.
+        assert!(MxShieldConfig::from_toml_str(
+            "[settings.users.\"a@b.example\".thresholds]\nreject = 1.0\n"
+        )
+        .is_err());
     }
 
     #[test]

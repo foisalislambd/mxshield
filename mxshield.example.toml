@@ -29,6 +29,8 @@ ham_weight = -3.0
 # Persistent training: file store (single node) OR Valkey/Redis (multi-node).
 # With neither set, Bayes is in-memory and training is lost on restart.
 path = "/var/lib/mxshield/bayes.json"
+# Fuzzy (SimHash) hashes persist here; spam learning feeds this store.
+fuzzy_path = "/var/lib/mxshield/fuzzy.json"
 # redis_url = "redis://127.0.0.1:6379/0"
 key_prefix = "mxshield:bayes"
 
@@ -51,8 +53,13 @@ max_archive_entries = 500
 max_compression_ratio = 100.0
 
 [clamav]
-# Enable when a clamd is reachable (e.g. compose service "clamav").
-enabled = false
+# Antivirus is ON in the shipped config. It expects a reachable clamd:
+# the shipped docker-compose.yml runs one (service "clamav", ~1-1.5 GiB
+# RAM) and overrides address/fail_closed via environment. For a local
+# clamd this default address works as-is. If you have no clamd, set
+# enabled = false; while enabled-but-unreachable with fail_closed =
+# false, scans still flow and carry a CLAMAV_FAIL_OPEN symbol.
+enabled = true
 address = "127.0.0.1:3310"
 timeout_ms = 5000
 fail_closed = false
@@ -72,6 +79,27 @@ block_domains = []
 enabled = true
 dir = "/var/lib/mxshield/quarantine"
 max_items = 10000
+# Releasing a held message trains Bayes ham for its recipients;
+# POST /v1/quarantine/{id}/learn-spam trains spam and deletes it.
+
+[settings]
+# Per-user / per-domain spam settings + custom rules, also editable at
+# runtime via the /v1/settings API (persisted to this file).
+path = "/var/lib/mxshield/settings.json"
+# [settings.users."alice@example.com"]
+# allow_senders = ["friend@corp.org"]
+# block_domains = ["evil.example"]
+# greylist_enabled = false
+# [settings.users."alice@example.com".thresholds]
+# reject = 10.0
+# [[settings.users."alice@example.com".custom_rules]]
+# name = "wire"
+# field = "subject"        # subject | body | from | url | header
+# contains = "wire transfer"
+# score = 7.0
+# action = "quarantine"    # optional forced action
+# [settings.domains."example.com"]
+# block_domains = ["spam.example"]
 
 [weights]
 # Override default symbol weights as needed:
