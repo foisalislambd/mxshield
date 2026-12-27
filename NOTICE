@@ -1,0 +1,6 @@
+mxshield
+Copyright 2026 Foisal Islam
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+Third-party dependencies retain their own licenses and notices; see Cargo.toml
+and the dependency metadata published with each crate.

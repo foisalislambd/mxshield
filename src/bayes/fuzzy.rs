@@ -156,6 +156,102 @@ impl FuzzyStore for InMemoryFuzzyStore {
     }
 }
 
+/// On-disk FuzzyStore (JSON, atomic rewrite on record) so fuzzy training
+/// survives restarts on single-node deployments without Redis.
+#[derive(Debug)]
+pub struct FileFuzzyStore {
+    path: std::path::PathBuf,
+    entries: RwLock<HashMap<u64, (String, f64)>>,
+}
+
+impl FileFuzzyStore {
+    /// Open (or create) the fuzzy store file at `path`.
+    pub fn new(path: impl Into<std::path::PathBuf>) -> Result<Self, MxShieldError> {
+        let path = path.into();
+        let mut entries = HashMap::new();
+        if path.exists() {
+            let raw = std::fs::read_to_string(&path)?;
+            let loaded: HashMap<String, (String, f64)> =
+                serde_json::from_str(&raw).map_err(|err| {
+                    MxShieldError::Store(format!("corrupt fuzzy store {}: {err}", path.display()))
+                })?;
+            for (hex, value) in loaded {
+                if let Ok(hash) = u64::from_str_radix(&hex, 16) {
+                    entries.insert(hash, value);
+                }
+            }
+        } else if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        Ok(Self {
+            path,
+            entries: RwLock::new(entries),
+        })
+    }
+
+    fn persist(&self, entries: &HashMap<u64, (String, f64)>) -> Result<(), MxShieldError> {
+        let serializable: HashMap<String, (String, f64)> = entries
+            .iter()
+            .map(|(hash, value)| (format!("{hash:016x}"), value.clone()))
+            .collect();
+        let raw = serde_json::to_string(&serializable)
+            .map_err(|err| MxShieldError::Store(err.to_string()))?;
+        let tmp = self.path.with_extension("json.tmp");
+        std::fs::write(&tmp, raw)?;
+        std::fs::rename(&tmp, &self.path)?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl FuzzyStore for FileFuzzyStore {
+    async fn record(&self, hash: u64, label: &str, weight: f64) -> Result<(), MxShieldError> {
+        let snapshot = {
+            let mut guard = self
+                .entries
+                .write()
+                .map_err(|_| MxShieldError::Store("file fuzzy lock poisoned".into()))?;
+            guard.insert(hash, (label.to_string(), weight));
+            guard.clone()
+        };
+        self.persist(&snapshot)
+    }
+
+    async fn find_nearest(
+        &self,
+        hash: u64,
+        max_distance: u32,
+    ) -> Result<Option<FuzzyHit>, MxShieldError> {
+        let guard = self
+            .entries
+            .read()
+            .map_err(|_| MxShieldError::Store("file fuzzy lock poisoned".into()))?;
+        let mut best: Option<FuzzyHit> = None;
+        for (&stored, (label, weight)) in guard.iter() {
+            let dist = hamming_distance(hash, stored);
+            if dist <= max_distance && best.as_ref().is_none_or(|b| dist < b.distance) {
+                best = Some(FuzzyHit {
+                    matched_hash: stored,
+                    distance: dist,
+                    label: label.clone(),
+                    weight: *weight,
+                });
+            }
+        }
+        Ok(best)
+    }
+
+    async fn count(&self) -> Result<usize, MxShieldError> {
+        let guard = self
+            .entries
+            .read()
+            .map_err(|_| MxShieldError::Store("file fuzzy lock poisoned".into()))?;
+        Ok(guard.len())
+    }
+}
+
 /// Valkey / Redis backed FuzzyStore.
 #[derive(Debug, Clone)]
 pub struct RedisFuzzyStore {
@@ -296,16 +392,24 @@ impl Rule for FuzzyRule {
             .find_nearest(fp, self.config.fuzzy_max_distance)
             .await?
         {
-            let score = if hit.weight > 0.0 {
-                hit.weight
-            } else {
+            // Signed weights: positive = known spam, negative = known ham
+            // (recorded via /v1/fuzzy with a negative weight). Zero falls
+            // back to the configured spam weight.
+            let score = if hit.weight == 0.0 {
                 self.config.fuzzy_weight
+            } else {
+                hit.weight
+            };
+            let (symbol, kind) = if score < 0.0 {
+                ("FUZZY_HAM", "ham")
+            } else {
+                ("FUZZY_DENIED", "spam")
             };
             return Ok(vec![SymbolHit::new(
-                "FUZZY_DENIED",
+                symbol,
                 score,
                 format!(
-                    "Near-duplicate spam body matched SimHash {:016x} (distance={})",
+                    "Near-duplicate {kind} body matched SimHash {:016x} (distance={})",
                     hit.matched_hash, hit.distance
                 ),
             )
@@ -313,5 +417,34 @@ impl Rule for FuzzyRule {
             .with_option(hit.label)]);
         }
         Ok(Vec::new())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::ScanContext;
+
+    #[tokio::test]
+    async fn file_fuzzy_store_persists_and_ham_weight_subtracts() {
+        let dir = std::env::temp_dir().join(format!("mxshield-fuzzy-{}", std::process::id()));
+        let path = dir.join("fuzzy.json");
+        let body = "quarterly meeting notes and project status update for the whole team";
+        let hash = simhash_text(body);
+        {
+            let store = FileFuzzyStore::new(&path).expect("open");
+            store.record(hash, "ham_fuzzy", -4.0).await.expect("record");
+        }
+        let reopened = Arc::new(FileFuzzyStore::new(&path).expect("reopen"));
+        assert_eq!(reopened.count().await.expect("count"), 1);
+
+        let rule = FuzzyRule::new(BayesConfig::default(), reopened);
+        let raw = format!("From: a@corp.org\r\nSubject: notes\r\n\r\n{body}\r\n");
+        let ctx = ScanContext::from_raw(raw.into_bytes()).expect("ctx");
+        let hits = rule.evaluate(&ctx).await.expect("eval");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "FUZZY_HAM");
+        assert!((hits[0].score + 4.0).abs() < 0.001);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -3,9 +3,9 @@
 [![Crates.io](https://img.shields.io/crates/v/mxshield.svg)](https://crates.io/crates/mxshield)
 [![Docs.rs](https://docs.rs/mxshield/badge.svg)](https://docs.rs/mxshield)
 [![CI](https://github.com/foisalislambd/mxshield/actions/workflows/ci.yml/badge.svg)](https://github.com/foisalislambd/mxshield/actions/workflows/ci.yml)
-[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-**mxshield** is a high-speed, memory-safe Rust anti-spam, email authentication, and MIME/macro security engine built with `#![forbid(unsafe_code)]`. It evaluates incoming and outgoing mail over HTTP (`/checkv2` and `/v1/*`) or Milter TCP, combining SPF/DKIM/DMARC/ARC verification, DNSBLs, greylisting, per-user Bayesian filtering, and deep OOXML/OLE2/PDF/phishing inspection.
+**mxshield** is a high-speed, memory-safe Rust anti-spam, email authentication, and MIME/macro security engine built with `#![forbid(unsafe_code)]`. It evaluates incoming and outgoing mail over HTTP (`/checkv2` and `/v1/*`) or Milter TCP, combining SPF/DKIM/DMARC/ARC verification, DNSBLs, greylisting, per-user Bayesian filtering, ClamAV antivirus (on by default in the shipped compose stack), per-user/domain spam settings with custom rules, and deep OOXML/OLE2/PDF/phishing inspection.
 
 **Replaces:** Rspamd (+ Olefy-style attachment scanning) in a Mailcow-style stack.
 
@@ -15,7 +15,7 @@
   mxwire ──POST /v1/scan──▶ ┌────────────────── mxshield ──────────────────┐
   (or any MTA via Milter)   │ SPF/DKIM/DMARC/ARC/BIMI · DNSBL/SURBL        │
   mailox panel ──quarantine/│ greylist · rate limit · Bayes (per-user)     │
-                learn API──▶│ MIME/macro/PDF/phishing inspection · ClamAV? │
+                learn API──▶│ MIME/macro/PDF/phishing inspection · ClamAV  │
                             │ verdict: accept/header/greylist/quarantine/  │
                             │          soft_reject/reject + score+symbols  │
                             └──────────────────────────────────────────────┘
@@ -30,7 +30,10 @@ It also runs standalone as a drop-in scanner for any MTA that can call an HTTP `
 ## Features
 
 - **Email authentication** — native SPF, DKIM, DMARC, and ARC verification with clean `Authentication-Results` headers.
-- **Multi-layer spam scoring** — DNSBL/SURBL lookups, greylisting, fuzzy hashing, rate limiting, and per-user/global Bayesian learning.
+- **Multi-layer spam scoring** — DNSBL/SURBL lookups (query-error codes never score), greylisting, fuzzy hashing, rate limiting, and per-user/global Bayesian learning. Spam learning also feeds the fuzzy store.
+- **ClamAV antivirus** — on by default in the shipped `docker-compose.yml` (clamd service, fail-closed) and in `mxshield.example.toml`; virus hits reject. Needs ~1–1.5 GiB RAM for signatures.
+- **Per-user/domain settings** — thresholds, allow/block sender lists, custom substring rules with optional forced actions, greylist/Bayes opt-outs, via TOML `[settings]` or the `/v1/settings` API, enforced in scan immediately.
+- **Quarantine that learns** — releasing held mail trains Bayes ham for its recipients (once); `POST /v1/quarantine/{id}/learn-spam` trains spam and deletes the item.
 - **Deep content inspection** — detects dangerous attachments, Office OOXML/OLE2 macros, suspicious PDF actions, and phishing URLs without needing heavy external runtimes.
 - **Drop-in HTTP & Milter daemon** — exposes `/checkv2`, `/v1/scan`, `/v1/health`, and an optional Milter TCP listener.
 
@@ -44,19 +47,21 @@ Available on [crates.io/crates/mxshield](https://crates.io/crates/mxshield):
 cargo install mxshield
 ```
 
-### 2. Run with Docker
+### 2. Run with Docker Compose (ClamAV on by default)
 
 ```bash
-docker pull ghcr.io/foisalislambd/mxshield:latest
-docker run -d --name mxshield \
-  -p 127.0.0.1:11333:11333 -p 127.0.0.1:11332:11332 \
-  -v mxshield-data:/var/lib/mxshield \
-  -e MXSHIELD_CLAMAV_ENABLED=true -e MXSHIELD_CLAMAV_ADDRESS=clamav:3310 \
-  ghcr.io/foisalislambd/mxshield:latest
-# The image loads /etc/mxshield/mxshield.toml (mount your own over it) and
-# persists Bayes training + quarantine in the /var/lib/mxshield volume.
-# Keep the ports private (localhost / internal network only).
+docker compose up -d   # mxshield + clamav, antivirus enabled, fail-closed
+curl http://127.0.0.1:11333/v1/health   # clamav_enabled: true
 ```
+
+The shipped [`docker-compose.yml`](docker-compose.yml) runs a `clamav`
+service (signature DB on a volume, ~1-1.5 GiB RAM) and points mxshield at
+it. Without Compose, the image loads `/etc/mxshield/mxshield.toml` (mount
+your own over it) where ClamAV is also enabled against a local clamd at
+`127.0.0.1:3310`; set `MXSHIELD_CLAMAV_ENABLED=false` if you run no clamd
+at all. Bayes training, fuzzy hashes, settings and quarantine persist in
+the `/var/lib/mxshield` volume. Keep the ports private (localhost /
+internal network only).
 
 Verify the daemon is healthy:
 
@@ -128,13 +133,17 @@ and DMARC `p=reject` failures always `reject`; DMARC `p=quarantine` failures
 | `POST /v1/learn/spam`, `POST /v1/learn/ham` | Same, versioned aliases |
 | `GET /v1/quarantine` | List held messages |
 | `GET /v1/quarantine/{id}` | Held message + `raw_base64` |
-| `POST /v1/quarantine/{id}/release` | Mark released, returns `raw_base64` for caller reinjection |
+| `POST /v1/quarantine/{id}/release` | Mark released, train Bayes ham for recipients (first release only), return `raw_base64` for caller reinjection |
+| `POST /v1/quarantine/{id}/learn-spam` | Train Bayes spam (+ fuzzy hash) for recipients, delete held message |
 | `DELETE /v1/quarantine/{id}` | Delete held message |
+| `GET /v1/settings` | All per-user/domain spam settings |
+| `GET/PUT/DELETE /v1/settings/users/{user}` | One mailbox's thresholds, allow/block lists, custom rules |
+| `GET/PUT/DELETE /v1/settings/domains/{domain}` | Same, for a whole recipient domain |
 | `POST /v1/fuzzy`, `POST /v1/reply/register` | Fuzzy hash add / reply-whitelist register |
 | `GET /v1/health`, `GET /ping`, `GET /v1/stats`, `GET /v1/symbols`, `GET /metrics` | Health, stats, Prometheus metrics |
 
 Set `server.api_token` (or `MXSHIELD_API_TOKEN`) to require
-`Authorization: Bearer <token>` on learn/fuzzy/quarantine endpoints.
+`Authorization: Bearer <token>` on learn/fuzzy/quarantine/settings endpoints.
 There is no web UI; use the API/metrics or the mailox admin panel.
 
 ### Configuration file
@@ -148,7 +157,8 @@ One TOML file (see [`mxshield.example.toml`](mxshield.example.toml) for every op
 | `[bayes]` | Classifier on/off, `min_learns`, spam/ham weights, persistent `path` file or Valkey/Redis `redis_url` |
 | `[auth]` | SPF/DKIM/DMARC/ARC/BIMI checks, `dnsbl_zones`, `surbl_zones` |
 | `[inspect]` | Phishing-URL, PDF and RTF inspection, archive limits (`max_archive_entries`, `max_compression_ratio`) |
-| `[clamav]` | Optional clamd antivirus: `enabled`, `address`, `timeout_ms`, `fail_closed` |
+| `[clamav]` | clamd antivirus (enabled in the shipped config/compose): `enabled`, `address`, `timeout_ms`, `fail_closed` |
+| `[settings]` | Per-user/domain spam settings + custom rules: `path`, `[settings.users."a@b"]`, `[settings.domains."b"]` (thresholds, allow/block, `custom_rules`, greylist/Bayes opt-outs) |
 | `[guard]` | Greylisting delays, rate limits, allow/block IP and domain lists |
 | `[quarantine]` | Held-message store: `enabled`, `dir`, `max_items` |
 | `[weights]` | Per-symbol score overrides |
@@ -162,7 +172,8 @@ Environment variables then override the file: `MXSHIELD_BIND`,
 `MXSHIELD_API_TOKEN`, `MXSHIELD_BAYES_PATH` (persistent Bayes file),
 `MXSHIELD_BAYES_REDIS_URL` (Valkey/Redis Bayes+fuzzy+guard),
 `MXSHIELD_CLAMAV_ENABLED`, `MXSHIELD_CLAMAV_ADDRESS`,
-`MXSHIELD_CLAMAV_FAIL_CLOSED`, `MXSHIELD_QUARANTINE_DIR`,
+`MXSHIELD_CLAMAV_FAIL_CLOSED`, `MXSHIELD_CLAMAV_TIMEOUT_MS`,
+`MXSHIELD_FUZZY_PATH`, `MXSHIELD_SETTINGS_PATH`, `MXSHIELD_QUARANTINE_DIR`,
 `MXSHIELD_QUARANTINE_ENABLED`, `MXSHIELD_REJECT_THRESHOLD`,
 `MXSHIELD_GREYLIST_DELAY_SECS`. Without `bayes.path` or `redis_url`,
 Bayes training is in-memory only and lost on restart.
@@ -225,9 +236,6 @@ Mailox is built as five focused, standalone Rust engines that work seamlessly to
 
 ## License
 
-Dual-licensed under either of:
-
-- **MIT License** ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
-- **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE) or <https://www.apache.org/licenses/LICENSE-2.0>)
-
-at your option.
+Licensed under the **Apache License, Version 2.0** ([LICENSE](LICENSE) or
+<https://www.apache.org/licenses/LICENSE-2.0>). Third-party dependencies
+retain their own licenses and notices (see [NOTICE](NOTICE)).

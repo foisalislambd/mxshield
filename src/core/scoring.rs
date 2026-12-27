@@ -314,6 +314,10 @@ pub struct ScanVerdict {
     pub header_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header_value: Option<String>,
+    /// Per-user/domain settings scope applied to this scan, when any
+    /// (`user:<addr>` or `domain:<domain>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_scope: Option<String>,
     /// Set by the HTTP server when a quarantined message was stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quarantine_id: Option<String>,
@@ -336,6 +340,7 @@ pub struct ScoringEngine {
     weight_overrides: HashMap<String, f64>,
     force_actions: Vec<ForceActionRule>,
     rules: Vec<Arc<dyn Rule>>,
+    settings: Option<Arc<crate::core::settings::SettingsStore>>,
 }
 
 impl std::fmt::Debug for ScoringEngine {
@@ -357,6 +362,7 @@ impl ScoringEngine {
             weight_overrides,
             force_actions: Vec::new(),
             rules: Vec::new(),
+            settings: None,
         }
     }
 
@@ -373,6 +379,15 @@ impl ScoringEngine {
         self.force_actions.push(rule);
         self.force_actions
             .sort_by_key(|a| std::cmp::Reverse(a.priority));
+    }
+
+    /// Attach the per-user/domain settings store: scans resolve the
+    /// recipient scope and apply its thresholds and greylist/Bayes
+    /// opt-outs on top of the global configuration.
+    #[must_use]
+    pub fn with_settings(mut self, settings: Arc<crate::core::settings::SettingsStore>) -> Self {
+        self.settings = Some(settings);
+        self
     }
 
     /// Register a rule in the pipeline.
@@ -418,8 +433,41 @@ impl ScoringEngine {
             }
         }
 
+        // Per-user/domain settings: opt-outs drop their symbols before
+        // scoring; thresholds override the global cut-offs for this scan.
+        let recipients = if ctx.envelope_to.is_empty() {
+            &ctx.message.to
+        } else {
+            &ctx.envelope_to
+        };
+        let resolved = self
+            .settings
+            .as_ref()
+            .and_then(|store| store.resolve(ctx.user.as_deref(), recipients));
+        let (settings_scope, effective_thresholds) = match &resolved {
+            Some((scope, settings)) => {
+                let drop_greylist = settings.greylist_enabled == Some(false);
+                let drop_bayes = settings.bayes_enabled == Some(false);
+                if drop_greylist || drop_bayes {
+                    symbols.retain(|hit| {
+                        !(drop_greylist && hit.name == "GUARD_GREYLIST_DEFER")
+                            && !(drop_bayes
+                                && (hit.name == "BAYES_SPAM" || hit.name == "BAYES_HAM"))
+                    });
+                    total_score = symbols.iter().map(|h| h.score).sum();
+                }
+                let thresholds = settings
+                    .thresholds
+                    .as_ref()
+                    .map_or_else(|| self.thresholds.clone(), |o| o.merge(&self.thresholds));
+                (Some(scope.clone()), thresholds)
+            }
+            None => (None, self.thresholds.clone()),
+        };
+
         total_score = (total_score * 100.0).round() / 100.0;
-        let (action, action_message, header_changes) = self.resolve_action(total_score, &symbols);
+        let (action, action_message, header_changes) =
+            self.resolve_action(total_score, &symbols, &effective_thresholds);
         let quarantine_reason = if action == Action::Quarantine {
             Some(
                 action_message
@@ -466,6 +514,7 @@ impl ScoringEngine {
             header_name,
             header_value,
             quarantine_id: None,
+            settings_scope,
             duration_ms,
         })
     }
@@ -474,6 +523,7 @@ impl ScoringEngine {
         &self,
         score: f64,
         symbols: &[SymbolHit],
+        thresholds: &ThresholdsConfig,
     ) -> (Action, Option<String>, Vec<HeaderChange>) {
         let active: HashSet<&str> = symbols.iter().map(|s| s.name.as_str()).collect();
 
@@ -502,36 +552,68 @@ impl ScoringEngine {
                 Vec::new(),
             );
         }
-        if active.contains("GUARD_BLOCKLIST") || active.contains("CLAMAV_VIRUS") {
+        if active.contains("GUARD_BLOCKLIST")
+            || active.contains("USER_BLOCKLIST")
+            || active.contains("CLAMAV_VIRUS")
+        {
             return (Action::Reject, None, Vec::new());
         }
-        if active.contains("GUARD_ALLOWLIST") {
+        if active.contains("GUARD_ALLOWLIST") || active.contains("USER_ALLOWLIST") {
             return (Action::Accept, None, Vec::new());
         }
         if active.contains("GUARD_RATE_LIMITED") || active.contains("CLAMAV_SCAN_FAILED") {
             return (Action::SoftReject, None, Vec::new());
         }
-        if active.contains("DMARC_POLICY_QUARANTINE") && score < self.thresholds.reject {
+        // Per-user/domain custom rules may force an action; the most
+        // severe forced action wins. Hard policy above (GTUBE, DMARC
+        // p=reject, blocklist, virus) still outranks them.
+        let mut forced: Option<Action> = None;
+        for hit in symbols {
+            for opt in &hit.options {
+                if let Some(name) = opt.strip_prefix("force_action:") {
+                    let action = match name {
+                        "accept" => Some(Action::Accept),
+                        "add_header" => Some(Action::AddHeader),
+                        "greylist" => Some(Action::Greylist),
+                        "soft_reject" => Some(Action::SoftReject),
+                        "quarantine" => Some(Action::Quarantine),
+                        "reject" => Some(Action::Reject),
+                        _ => None,
+                    };
+                    if let Some(action) = action {
+                        forced = Some(forced.map_or(action, |f: Action| f.max(action)));
+                    }
+                }
+            }
+        }
+        if let Some(action) = forced {
+            return (
+                action,
+                Some("Forced by custom spam rule".into()),
+                Vec::new(),
+            );
+        }
+        if active.contains("DMARC_POLICY_QUARANTINE") && score < thresholds.reject {
             return (
                 Action::Quarantine,
                 Some("Quarantined by DMARC policy (p=quarantine)".into()),
                 Vec::new(),
             );
         }
-        if active.contains("GUARD_GREYLIST_DEFER") && score < self.thresholds.reject {
+        if active.contains("GUARD_GREYLIST_DEFER") && score < thresholds.reject {
             return (Action::Greylist, None, Vec::new());
         }
 
         // 3. Threshold-based disposition.
-        let action = if score >= self.thresholds.reject {
+        let action = if score >= thresholds.reject {
             Action::Reject
-        } else if score >= self.thresholds.quarantine {
+        } else if score >= thresholds.quarantine {
             Action::Quarantine
-        } else if score >= self.thresholds.soft_reject {
+        } else if score >= thresholds.soft_reject {
             Action::SoftReject
-        } else if score >= self.thresholds.greylist {
+        } else if score >= thresholds.greylist {
             Action::Greylist
-        } else if score >= self.thresholds.add_header {
+        } else if score >= thresholds.add_header {
             Action::AddHeader
         } else {
             Action::Accept

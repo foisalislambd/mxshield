@@ -223,6 +223,17 @@ impl QuarantineStore {
     /// Mark released and return item + raw base64 for caller reinjection.
     /// Idempotent: releasing twice returns the same payload.
     pub fn release(&self, id: &str) -> Result<Option<(QuarantineItem, String)>, MxShieldError> {
+        Ok(self
+            .release_once(id)?
+            .map(|(item, raw, _first)| (item, raw)))
+    }
+
+    /// Like [`Self::release`], plus whether this call was the first
+    /// release (`true`) — the caller trains Bayes ham exactly once.
+    pub fn release_once(
+        &self,
+        id: &str,
+    ) -> Result<Option<(QuarantineItem, String, bool)>, MxShieldError> {
         if !valid_id(id) {
             return Ok(None);
         }
@@ -233,6 +244,7 @@ impl QuarantineStore {
         let Some(stored) = guard.get_mut(id) else {
             return Ok(None);
         };
+        // (first-release flag is computed below)
         if !stored.item.released {
             stored.item.released = true;
             stored.item.released_at_unix = Some(now_unix());
@@ -245,11 +257,13 @@ impl QuarantineStore {
             return Ok(Some((
                 snapshot.item,
                 base64::engine::general_purpose::STANDARD.encode(&snapshot.raw),
+                true,
             )));
         }
         Ok(Some((
             stored.item.clone(),
             base64::engine::general_purpose::STANDARD.encode(&stored.raw),
+            false,
         )))
     }
 

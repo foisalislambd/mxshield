@@ -1,6 +1,6 @@
 # mxshield — AI agent guide
 
-Exact, copy-pasteable instructions for an AI agent (or a human in a hurry) deploying, configuring and verifying mxshield v0.2.1. mxshield is the Rust anti-spam, email-authentication and MIME/macro security engine of the [mailox](https://github.com/foisalislambd/mailox) suite; it replaces Rspamd (+ Olefy-style attachment scanning) in a Mailcow-style stack.
+Exact, copy-pasteable instructions for an AI agent (or a human in a hurry) deploying, configuring and verifying mxshield v0.2.2. mxshield is the Rust anti-spam, email-authentication and MIME/macro security engine of the [mailox](https://github.com/foisalislambd/mailox) suite; it replaces Rspamd (+ Olefy-style attachment scanning) in a Mailcow-style stack.
 
 ## Rules
 
@@ -20,7 +20,7 @@ docker run -d --name mxshield \
 curl http://localhost:11333/v1/health
 ```
 
-The image loads `/etc/mxshield/mxshield.toml` (mount your own over it) and persists Bayes training + quarantine under `/var/lib/mxshield`. Optional ClamAV: `-e MXSHIELD_CLAMAV_ENABLED=true -e MXSHIELD_CLAMAV_ADDRESS=clamav:3310`. Keep both ports private — mxshield trusts the envelope data its caller sends.
+The image loads `/etc/mxshield/mxshield.toml` (mount your own over it) and persists Bayes training + quarantine under `/var/lib/mxshield`. ClamAV is enabled in the shipped config against a local clamd (`127.0.0.1:3310`); the shipped `docker-compose.yml` runs clamd for you (fail-closed, ~1-1.5 GiB RAM) — prefer `docker compose up -d`. With no clamd at all, add `-e MXSHIELD_CLAMAV_ENABLED=false`. Keep both ports private — mxshield trusts the envelope data its caller sends.
 
 ## Configure
 

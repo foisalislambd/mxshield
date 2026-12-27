@@ -1,0 +1,46 @@
+# mxshield + ClamAV (antivirus ON by default in this shipped stack).
+#
+#   docker compose up -d
+#   curl http://127.0.0.1:11333/v1/health
+#
+# ClamAV (clamd) needs roughly 1-1.5 GiB RAM for its signature database;
+# that is the cost of default-on antivirus. On a very small host, remove
+# the clamav service and set MXSHIELD_CLAMAV_ENABLED=false instead.
+# Ports stay on loopback: mxshield trusts caller-supplied envelope data.
+services:
+  clamav:
+    image: clamav/clamav:latest
+    restart: unless-stopped
+    # Signature DB lives on a volume so restarts do not re-download it.
+    volumes:
+      - clamav-db:/var/lib/clamav
+    mem_limit: 2g
+    # clamd only needs to be reachable from mxshield, never published.
+
+  mxshield:
+    image: ghcr.io/foisalislambd/mxshield:latest
+    # Build locally instead of pulling: uncomment the next two lines.
+    # build: .
+    restart: unless-stopped
+    depends_on:
+      clamav:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:11333:11333"
+      - "127.0.0.1:11332:11332"
+    environment:
+      # Antivirus on by default, pointed at the compose clamd, and
+      # fail-closed: if clamd is down, mail is tempfailed (4xx), not
+      # silently accepted unscanned.
+      MXSHIELD_CLAMAV_ENABLED: "true"
+      MXSHIELD_CLAMAV_ADDRESS: "clamav:3310"
+      MXSHIELD_CLAMAV_FAIL_CLOSED: "true"
+      # Set a token before exposing learn/quarantine/settings APIs to
+      # anything beyond your own panel:
+      # MXSHIELD_API_TOKEN: "change-me"
+    volumes:
+      - mxshield-data:/var/lib/mxshield
+
+volumes:
+  clamav-db:
+  mxshield-data:

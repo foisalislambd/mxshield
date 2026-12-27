@@ -5,6 +5,7 @@ pub mod error;
 pub mod mime;
 pub mod rules;
 pub mod scoring;
+pub mod settings;
 
 pub use config::MxShieldConfig;
 pub use error::MxShieldError;
@@ -14,6 +15,7 @@ pub use scoring::{
     evaluate_symbol_expression, Action, ForceActionRule, HeaderChange, Rule, ScanContext,
     ScanVerdict, ScoringEngine, SymbolHit,
 };
+pub use settings::{SettingsStore, UserSettingsRule};
 
 #[cfg(test)]
 mod tests {
