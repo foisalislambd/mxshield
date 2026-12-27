@@ -2,6 +2,7 @@
 //! per-user/domain settings + custom rules enforced in scan, and
 //! quarantine release/learn-spam Bayes training.
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use mxshield::auth::MockDnsResolver;
@@ -43,7 +44,7 @@ async fn request(
         body.len()
     );
     for (k, v) in headers {
-        req.push_str(&format!("{k}: {v}\r\n"));
+        let _ = write!(req, "{k}: {v}\r\n");
     }
     req.push_str("\r\n");
     req.push_str(body);

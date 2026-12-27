@@ -249,7 +249,7 @@ mod tests {
             &HashMap::new(),
         )
         .await;
-        assert!(hits.is_empty());
+        assert_eq!(hits.len(), 0);
     }
 
     #[tokio::test]

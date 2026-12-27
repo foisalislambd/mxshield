@@ -350,6 +350,7 @@ impl std::fmt::Debug for ScoringEngine {
             .field("weight_overrides", &self.weight_overrides)
             .field("force_actions", &self.force_actions)
             .field("rule_count", &self.rules.len())
+            .field("settings", &self.settings.is_some())
             .finish()
     }
 }
